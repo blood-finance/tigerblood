@@ -4,6 +4,17 @@
 
 **`tigerblood`** is a standalone TigerBeetle-inspired financial accounting server & deterministic VOPR crash-fault simulator written in [Blood](https://github.com/anomalyco/blood) — powered directly by our pure `caps: []` double-entry accounting kernel [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger).
 
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | Server: `[.Fs, .Net, .Stdio, .Env]` · `blood_ledger` dep: **`caps: []`** · VOPR engine: `needs {}` |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 8/8 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (31,843–39,038 wire cases / 88 edges observed across runs) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.15%** (175/192 killed, **0 unviable**, **100%** on `wire.blood`, **95.65%** on `storage.blood`) |
+| **Deterministic VOPR** | **500/500** native `-O3` real-`WalStore` crash/torn-tail/bit-flip seeds + golden `seed=42` & `seed=2663` regressions + `FaultyWriteFs` poison tests |
+| **Native `-O3` Speed** | `wire_frame_roundtrip_10`: **4.04 µs** (pure codec) · `vopr_500_ops`: **404.3 µs** (quiet M-series) |
+
 ## Architecture
 
 Manifest capabilities: `caps: [.Fs, .Net, .Stdio, .Env]` (`blood_ledger` dep granted `caps: []`).
