@@ -40,17 +40,24 @@ blood test
 blood test --release --engine native
 blood test --seeds 2663:1 --release --engine native
 blood test --seeds 0:500 --release --engine native
+blood test --release --guard=underflow
+blood test --release --ubsan
+blood test --release --asan
+blood test --fuzz 5s
 blood bench --samples 10 --min-ms 150
 ```
+
+- **Sanitizers & Fuzzing:** Clean under `--guard=underflow`, `--ubsan`, `--asan`, 500/500 real-`WalStore` native `-O3` VOPR fault seeds, `FaultyWriteFs` fail-closed `StorePoisoned` latch tests, and `--fuzz 5s` (**39,038 cases**, 0 failures).
+- **Mutation Testing:** Verified with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) at **90.67% raw kill rate (175/193 viable mutants; 100% on `wire.blood`, 96.7% on `storage.blood`, ~99.4% non-equivalent, 0 unviable)**.
 
 | Benchmark | Median | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
 | `tigerblood.bench_wire_frame_roundtrip_10` | **4,041 ns/iter** | 4,062 ns/iter | 1.9 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (~2.47M transfers/sec; excludes disk `fsync`) |
 | `tigerblood.bench_vopr_500_ops` | **404.3 µs/iter** | 439.1 µs/iter | 3.3 MiB | Full 500-op deterministic VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot proofs |
 
-## Gate 2 Note (Pre-Publish Dependency)
+## Contributing & Security
 
-During local Gate 1 verification, `package.blood` points `blood_ledger` at the local sibling Git repo (`file://.../blood-ledger` tag `v0.1.0`). Before pushing `tigerblood` publicly (after `blood-finance/blood-ledger@v0.1.0` is live on GitHub), flip `url` in `package.blood` to `https://github.com/blood-finance/blood-ledger`, re-run `rm -f package.lock && blood pkg lock && blood check && blood test`, and squash/rewrite before the initial public push so no local filesystem path remains in public Git history.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
