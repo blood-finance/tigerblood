@@ -1,24 +1,26 @@
 # `tigerblood`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Single-node, localhost-only, unauthenticated durable WAL server + VOPR deterministic fault simulator (`v0.1.0`; multi-node VSR/Raft consensus, authentication/TLS, and concurrent non-blocking connection multiplexing deferred to `v0.2+`). Because the `v0.1.0` accept loop is single-threaded without per-connection read deadlines, an idle local client can block subsequent connections until it disconnects. Not audited and not intended for production real-money workloads yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Single-node, localhost-only, unauthenticated durable WAL server + VOPR deterministic fault simulator (`v0.1.0`; multi-node VSR/Raft consensus, authentication/TLS, and concurrent non-blocking connection multiplexing deferred to `v0.2+`). Unaffiliated with TigerBeetle. Because the `v0.1.0` accept loop is single-threaded without per-connection read deadlines, an idle local client can block subsequent connections until it disconnects, and repeated `OP_EXPIRE_PENDING` calls append WAL frames unconditionally. Not audited and not intended for production real-money workloads yet.
 
 **`tigerblood`** is a standalone TigerBeetle-inspired financial accounting server & deterministic VOPR crash-fault simulator written in [Blood](https://github.com/anomalyco/blood) — powered directly by our pure `caps: []` double-entry accounting kernel [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger).
 
 ## Architecture
 
-| Layer | Source | Capabilities |
+Manifest capabilities: `caps: [.Fs, .Net, .Stdio, .Env]` (`blood_ledger` dep granted `caps: []`).
+
+| Layer | Source | Capabilities / Needs |
 | :--- | :--- | :--- |
-| **Accounting Kernel & WAL v2 Codec** | [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) | **`caps: []`** (zero disk, network, clock, or RNG; 16-bit header CRC + 32-bit chained frame CRC) |
-| **VOPR Deterministic Fault Simulator** | `vopr.blood` (drives the real `WalStore` + `handle_wire_request` over internal `MemFs` with SplitMix64 PRNG, torn tails, recovery-mode bit-flip probes, and full per-account snapshot diffs) | Pure deterministic simulation (`needs {}`) — identical seed reproduces bit-for-bit identical `trace_hash` and report |
-| **Durable Single-Node WAL Store** | `storage.blood` (`linear struct WalStore`, exclusive `FlockMode.ExclusiveNonBlocking` lock, post-lock sizing & recovery sync barrier, parent-dir fsync on creation, canonicalized atomic `BLWL` v2 batch frames, zero duplicate WAL bloat, fail-closed `poisoned` latch, `SyncMode.Stable` / `F_FULLFSYNC`) | `needs { std.sys.Fs }` |
-| **Binary TCP Wire Server & Client** | `wire.blood` + `server.blood` (`TGBL` CRC-32 framed protocol, server-assigned monotonic logical timestamps, `OP_EXPIRE_PENDING` sweep op, full per-item `(index, error_code)` batch errors, per-connection fault isolation, opaque wire error codes) | `needs { std.sys.Net, std.sys.Fs }` |
+| **Accounting Kernel & WAL v2 Codec** | [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) | **`caps: []`** (zero host services; 16-bit truncated IEEE CRC-32 header check + chained IEEE CRC-32 frame check) |
+| **VOPR Deterministic Fault Simulator** | `vopr.blood` (drives the real `WalStore` + `handle_wire_request` over internal `MemFs` with SplitMix64 PRNG, simulated drop/duplicate steps, torn tails, in-memory bit-flip recovery probes, and full per-account snapshot diffs) | Pure deterministic simulation (`needs {}`) — identical `(seed, VoprConfig)` reproduces bit-for-bit identical `trace_hash` and report |
+| **Durable Single-Node WAL Store** | `storage.blood` (`linear struct WalStore`, exclusive `FlockMode.ExclusiveNonBlocking` lock, post-lock sizing & recovery sync barrier, parent-dir fsync on creation, canonicalized atomic `BLWL` v2 batch frames, zero duplicate bloat on account/transfer retries, fail-closed `poisoned` latch on write/sync errors, `SyncMode.Stable` — `F_FULLFSYNC` on macOS) | `needs { std.sys.Fs }` |
+| **Binary TCP Wire Server & Client** | `wire.blood` + `server.blood` (`TGBL` CRC-32 framed protocol, server-assigned monotonic logical timestamps, `OP_EXPIRE_PENDING` sweep op, full per-item `(index, error_code)` batch errors, per-connection fault isolation, opaque wire error codes) | `needs { std.sys.Net, std.sys.Fs }` (`run_tcp_server_with_banner` also `std.sys.Stdio`) |
 
 ## Quickstart
 
 ```sh
 blood build --release -o tigerblood
 
-# Run the deterministic VOPR crash/network/bit-flip fault simulator
+# Run the deterministic VOPR crash/duplicate/torn-tail/bit-flip simulator
 ./tigerblood sim --seed 42 --ops 10000
 
 # Start a durable single-node localhost TCP accounting server (exclusive WAL lock)
@@ -31,29 +33,28 @@ blood build --release -o tigerblood
 
 ## Verification & Benchmarks
 
-Measured on Apple Silicon (`macos-arm64`, Blood `0.0.26`, `-O3`):
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
 
 ```sh
-blood check
+blood check --all-errors
 blood lint
 blood test
 blood test --release --engine native
-blood test --seeds 2663:1 --release --engine native
+blood test --seeds 2663:1 --release --engine native   # historical WAL length-corruption regression seed
 blood test --seeds 0:500 --release --engine native
 blood test --release --guard=underflow
-blood test --release --ubsan
 blood test --release --asan
 blood test --fuzz 5s
 blood bench --samples 10 --min-ms 150
 ```
 
-- **Sanitizers & Fuzzing:** Clean under `--guard=underflow`, `--ubsan`, `--asan`, 500/500 real-`WalStore` native `-O3` VOPR fault seeds, `FaultyWriteFs` fail-closed `StorePoisoned` latch tests, and `--fuzz 5s` (**39,038 cases**, 0 failures).
-- **Mutation Testing:** Verified with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) at **90.67% raw kill rate (175/193 viable mutants; 100% on `wire.blood`, 96.7% on `storage.blood`, ~99.4% non-equivalent, 0 unviable)**.
+- **Sanitizers & Fuzzing:** Clean across 8 test blocks under `--guard=underflow`, `--asan`, 500/500 real-`WalStore` native `-O3` VOPR fault seeds, `FaultyWriteFs` fail-closed `StorePoisoned` latch tests, and timed VM `--fuzz 5s` (0 failures).
+- **Mutation Testing:** Verified unfiltered with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) (`blood-mutants --repo . --workers 8`) at **91.15% raw kill rate (175/192 viable mutants, 0 unviable, 2 timeouts)** — `wire.blood` **100%** (67/67), `storage.blood` **95.65%** (22/23), `server.blood` **91.89%** (34/37), `vopr.blood` **80.00%** (52/65).
 
-| Benchmark | Median | p95 | Peak RSS | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| `tigerblood.bench_wire_frame_roundtrip_10` | **4,041 ns/iter** | 4,062 ns/iter | 1.9 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (~2.47M transfers/sec; excludes disk `fsync`) |
-| `tigerblood.bench_vopr_500_ops` | **404.3 µs/iter** | 439.1 µs/iter | 3.3 MiB | Full 500-op deterministic VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot proofs |
+| Benchmark | Sampled Median (`-O3`, quiet M-series) | Peak RSS | Notes |
+| :--- | ---: | ---: | :--- |
+| `tigerblood.bench_wire_frame_roundtrip_10` | **4,041 ns/iter** | 1.9 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (~2.47M transfers/sec; excludes disk `fsync`) |
+| `tigerblood.bench_vopr_500_ops` | **404.3 µs/iter** | 3.3 MiB | Full 500-op deterministic VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot assertions |
 
 ## Contributing & Security
 
