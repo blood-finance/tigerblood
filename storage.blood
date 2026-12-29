@@ -1,0 +1,382 @@
+namespace tigerblood
+
+/// Maximum transfer pending timeout accepted on wire requests (in logical ticks).
+pub const MAX_TRANSFER_TIMEOUT: u64 = 86_400_000
+
+/// Recoverable server, storage, wire-protocol, and VOPR errors.
+@derive(Eq, Show)
+pub enum Error {
+    Ledger(blood_ledger.Error)
+    Io(str)
+    StorePoisoned
+    BatchTooLarge
+    ClientTimestampForbidden
+    TimeoutTooLarge
+    WireCorrupt
+    WireTruncated
+    WirePayloadTooLarge
+    WireChecksumMismatch
+    UnsupportedOp(u8)
+    RemoteError(str)
+    VoprViolation(str)
+    InvalidArgs(str)
+}
+
+/// Recovery report produced when opening a durable `WalStore`.
+@derive(Copy, Eq, Show)
+pub struct RecoveryStats {
+    pub records_replayed: u64
+    pub valid_bytes: u64
+    pub last_seq: u64
+    pub last_crc: u32
+    pub truncated_torn_tail: bool
+}
+
+/// Durable single-node accounting store wrapping pure `blood_ledger.Ledger`
+/// with a CRC-32 chained v2 Write-Ahead Log (`BLWL`) persisted through `std.sys.Fs`.
+///
+/// Guarantees:
+/// - Single-writer exclusive file lock (`FlockMode.ExclusiveNonBlocking`) held for the store lifetime
+/// - Atomic v2 WAL batch frames (`seq` + `prev_crc` chained; linked chains sit inside one CRC-32 frame)
+/// - Idempotent retries write zero duplicate bytes to the WAL
+/// - Fail-closed `poisoned` latch on any write/short-write/sync error (no uncommitted state is ever served)
+/// - `linear struct`: caller must explicitly call `store.close()` or `store.close_quiet()`.
+pub linear struct WalStore {
+    priv path: str
+    priv fd: std.os.Fd
+    priv sync_mode: std.os.SyncMode
+    priv ledger: blood_ledger.Ledger
+    priv wal_bytes: u64
+    priv last_seq: u64
+    priv last_crc: u32
+    priv poisoned: bool
+    priv recovery: RecoveryStats
+}
+
+pub fn WalStore.path(store: WalStore) -> view str {
+    store.path
+}
+
+pub fn WalStore.wal_bytes(store: WalStore) -> u64 {
+    store.wal_bytes
+}
+
+pub fn WalStore.last_seq(store: WalStore) -> u64 {
+    store.last_seq
+}
+
+pub fn WalStore.last_crc(store: WalStore) -> u32 {
+    store.last_crc
+}
+
+pub fn WalStore.is_poisoned(store: WalStore) -> bool {
+    store.poisoned
+}
+
+pub fn WalStore.recovery(store: WalStore) -> RecoveryStats {
+    store.recovery
+}
+
+pub fn WalStore.account_count(store: WalStore) -> u64 fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.account_count()
+}
+
+pub fn WalStore.transfer_count(store: WalStore) -> u64 fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.transfer_count()
+}
+
+pub fn WalStore.last_timestamp(store: WalStore) -> u64 fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.last_timestamp()
+}
+
+pub fn WalStore.get_account(store: WalStore, id: blood_ledger.U128) -> Option<blood_ledger.Account> fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.get_account(id)
+}
+
+pub fn WalStore.snapshot_accounts(store: WalStore) -> Vec<blood_ledger.Account> fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.snapshot_accounts()
+}
+
+pub fn WalStore.verify_invariants(store: WalStore) -> Vec<blood_ledger.LedgerConservation> fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    store.ledger.verify_invariants() catch { e => fail Error.Ledger(e) }
+}
+
+/// Opens (or creates) a durable WAL store at `path` under an exclusive non-blocking file lock.
+/// Determines empty vs existing state strictly AFTER acquiring the exclusive lock (no pre-lock TOCTOU),
+/// enforces exact read length (`pos == file_size`), scans chained `BLWL` v2 frames (header CRC-16 + body CRC-32),
+/// heals genuinely incomplete torn tails, and ALWAYS establishes a durability barrier (`Fs.sync`) before serving.
+pub fn WalStore.open(path: str, sync_mode: std.os.SyncMode) -> WalStore needs { std.sys.Fs } fails { Error } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch {
+        e => fail Error.Io("$e")
+    }
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("exclusive WAL lock failed: $e")
+        }
+    }
+
+    let file_size: u64 = std.sys.Fs.size(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("$e")
+        }
+    }
+
+    let ledger: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    if file_size == 0 {
+        std.sys.Fs.sync(fd, sync_mode) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail Error.Io("$e")
+            }
+        }
+        let is_real_fs: bool = std.sys.Fs.native_fd(fd).is_some()
+        if is_real_fs {
+            sync_parent_dir(path) catch {
+                e => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail e
+                }
+            }
+        }
+        return WalStore {
+            path: path.clone(),
+            fd,
+            sync_mode,
+            ledger,
+            wal_bytes: 0,
+            last_seq: 0,
+            last_crc: 0u32,
+            poisoned: false,
+            recovery: RecoveryStats {
+                records_replayed: 0,
+                valid_bytes: 0,
+                last_seq: 0,
+                last_crc: 0u32,
+                truncated_torn_tail: false,
+            },
+        }
+    }
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(file_size)
+    let pos: u64 = 0
+    while pos < file_size {
+        let got: u64 = std.sys.Fs.read_at(fd, pos, file_size - pos, mut raw) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail Error.Io("$e")
+            }
+        }
+        if got == 0 {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("premature EOF during WAL recovery read")
+        }
+        pos += got
+    }
+
+    let scan: blood_ledger.ReplayScan = blood_ledger.scan_wal(raw, true) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Ledger(e)
+        }
+    }
+    if scan.had_torn_tail {
+        std.sys.Fs.truncate(fd, scan.valid_bytes) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail Error.Io("$e")
+            }
+        }
+    }
+    // Always establish a durability barrier for recovered frames before serving idempotent retries!
+    std.sys.Fs.sync(fd, sync_mode) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("$e")
+        }
+    }
+
+    ledger.replay_records(scan.records) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Ledger(e)
+        }
+    }
+    let _ = ledger.verify_invariants() catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Ledger(e)
+        }
+    }
+
+    WalStore {
+        path: path.clone(),
+        fd,
+        sync_mode,
+        ledger,
+        wal_bytes: scan.valid_bytes,
+        last_seq: scan.last_seq,
+        last_crc: scan.last_crc,
+        poisoned: false,
+        recovery: RecoveryStats {
+            records_replayed: scan.records.len(),
+            valid_bytes: scan.valid_bytes,
+            last_seq: scan.last_seq,
+            last_crc: scan.last_crc,
+            truncated_torn_tail: scan.had_torn_tail,
+        },
+    }
+}
+
+/// Closes the WAL file descriptor cleanly (releasing the exclusive lock).
+pub fn WalStore.close(move store: WalStore) needs { std.sys.Fs } fails { Error } {
+    let WalStore { fd, .. } = move store
+    std.sys.Fs.close(move fd) catch { e => fail Error.Io("$e") }
+}
+
+/// Closes the WAL file descriptor ignoring close errors (suitable for `defer`).
+pub fn WalStore.close_quiet(move store: WalStore) needs { std.sys.Fs } {
+    let WalStore { fd, .. } = move store
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Durably commits an account creation batch:
+/// applies via `blood_ledger.create_accounts_detailed`, encodes ONLY newly applied accounts into
+/// a single chained atomic WAL v2 batch frame (`WAL_KIND_ACCOUNT_BATCH`), writes & fsyncs to disk.
+/// On any write/sync error, permanently poisons the store so uncommitted state can never be read.
+pub fn WalStore.create_accounts(
+    mut store: WalStore,
+    batch: [blood_ledger.Account],
+) -> Vec<blood_ledger.BatchError> needs { std.sys.Fs } fails { Error } {
+    if store.poisoned {
+        fail Error.StorePoisoned
+    }
+    if batch.len() > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let outcome: blood_ledger.BatchOutcome = store.ledger.create_accounts_detailed(batch)
+    if outcome.newly_applied_indices.is_empty() {
+        return outcome.errors
+    }
+    let applied: Vec<blood_ledger.Account> = blood_ledger.canonicalize_accounts_for_wal(
+        batch,
+        outcome.newly_applied_indices,
+    )
+    let next_seq: u64 = store.last_seq + 1
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + applied.len() * 32)
+    let crc: u32 = blood_ledger.encode_account_batch_frame(applied, next_seq, store.last_crc, mut frame) catch {
+        e => {
+            store.poisoned = true
+            fail Error.Ledger(e)
+        }
+    }
+    store.append_and_sync(frame, next_seq, crc)?
+    outcome.errors
+}
+
+/// Durably commits a transfer batch:
+/// applies via `blood_ledger.post_transfers_detailed`, encodes ONLY newly applied transfers
+/// (including linked chains intact!) into a single atomic WAL v2 batch frame (`WAL_KIND_TRANSFER_BATCH`),
+/// writes & fsyncs to disk. Poisons the store on any I/O failure.
+pub fn WalStore.post_transfers(
+    mut store: WalStore,
+    batch: [blood_ledger.Transfer],
+) -> Vec<blood_ledger.BatchError> needs { std.sys.Fs } fails { Error } {
+    if store.poisoned {
+        fail Error.StorePoisoned
+    }
+    if batch.len() > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let outcome: blood_ledger.BatchOutcome = store.ledger.post_transfers_detailed(batch)
+    if outcome.newly_applied_indices.is_empty() {
+        return outcome.errors
+    }
+    let applied: Vec<blood_ledger.Transfer> = blood_ledger.canonicalize_transfers_for_wal(
+        batch,
+        outcome.newly_applied_indices,
+    )
+    let next_seq: u64 = store.last_seq + 1
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + applied.len() * 104)
+    let crc: u32 = blood_ledger.encode_transfer_batch_frame(applied, next_seq, store.last_crc, mut frame) catch {
+        e => {
+            store.poisoned = true
+            fail Error.Ledger(e)
+        }
+    }
+    store.append_and_sync(frame, next_seq, crc)?
+    outcome.errors
+}
+
+/// Durably expires all timed-out pending holds as of `now_timestamp`.
+pub fn WalStore.expire_pending(mut store: WalStore, now_timestamp: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if store.poisoned {
+        fail Error.StorePoisoned
+    }
+    let expired: u64 = store.ledger.expire_pending(now_timestamp) catch {
+        e => fail Error.Ledger(e)
+    }
+    let next_seq: u64 = store.last_seq + 1
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    let crc: u32 = blood_ledger.encode_expire_pending_frame(now_timestamp, next_seq, store.last_crc, mut frame) catch {
+        e => {
+            store.poisoned = true
+            fail Error.Ledger(e)
+        }
+    }
+    store.append_and_sync(frame, next_seq, crc)?
+    expired
+}
+
+priv fn WalStore.append_and_sync(
+    mut store: WalStore,
+    frame: [u8],
+    next_seq: u64,
+    frame_crc: u32,
+) needs { std.sys.Fs } fails { Error } {
+    let written: u64 = std.sys.Fs.write_at(store.fd, store.wal_bytes, frame) catch {
+        e => {
+            store.poisoned = true
+            fail Error.Io("$e")
+        }
+    }
+    if written != frame.len() {
+        store.poisoned = true
+        fail Error.Io("short WAL write")
+    }
+    std.sys.Fs.sync(store.fd, store.sync_mode) catch {
+        e => {
+            store.poisoned = true
+            fail Error.Io("$e")
+        }
+    }
+    store.wal_bytes += written
+    store.last_seq = next_seq
+    store.last_crc = frame_crc
+}
+
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let b: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let dir: str = match last_slash {
+        .Some(0) => "/"
+        .Some(idx) => path[0..idx].clone()
+        .None => "."
+    }
+    let os_dir: std.path.OsPath = std.path.OsPath.from_str(dir)
+    std.sys.Fs.sync_dir_os(os_dir) catch {
+        e => fail Error.Io("parent dir sync failed: $e")
+    }
+}

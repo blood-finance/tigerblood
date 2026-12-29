@@ -1,0 +1,340 @@
+namespace tigerblood
+
+// =============================================================================
+// 2. Durable WalStore, Poisoned-Latch Fail-Closed, TCP Server & VOPR Tests
+// =============================================================================
+
+/// Test-only failing filesystem wrapper that injects a disk write failure on `write_at`,
+/// verifying that `WalStore` latches `poisoned = true` and fails closed on EVERY subsequent call!
+priv layer FaultyWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, "injected disk write failure")
+    }
+    ..
+}
+
+priv layer NullStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "WalStore fail-closed poisoned latch blocks EVERY read, write, wire handler, and connection after I/O failure" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv, NullStdio } {
+        provide { FaultyWriteFs } {
+            let store: WalStore = WalStore.open("/poison.wal", std.os.SyncMode.Stable)?
+            defer store.close_quiet()
+            assert store.path() == "/poison.wal" && !store.is_poisoned()
+
+            let a1: blood_ledger.Account = blood_ledger.Account.new(
+                blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 1,
+            )
+            // First WAL write fails -> store latches poisoned = true!
+            assert (try store.create_accounts([a1])) is .Err(Error.Io(_))
+            assert store.is_poisoned()
+
+            // EVERY accessor & mutator MUST immediately return Error.StorePoisoned!
+            assert (try store.account_count()) == .Err(Error.StorePoisoned)
+            assert (try store.transfer_count()) == .Err(Error.StorePoisoned)
+            assert (try store.last_timestamp()) == .Err(Error.StorePoisoned)
+            assert (try store.get_account(blood_ledger.U128.from_u64(1))) == .Err(Error.StorePoisoned)
+            assert (try store.snapshot_accounts()) == .Err(Error.StorePoisoned)
+            assert (try store.verify_invariants()) == .Err(Error.StorePoisoned)
+            assert (try store.create_accounts([a1])) == .Err(Error.StorePoisoned)
+            assert (try store.post_transfers([])) == .Err(Error.StorePoisoned)
+            assert (try store.expire_pending(10)) == .Err(Error.StorePoisoned)
+            assert (try handle_wire_request(mut store, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] }))
+                == .Err(Error.StorePoisoned)
+
+            let (srv_fd, cli_fd) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move srv_fd)
+            defer std.sys.Net.close_quiet(move cli_fd)
+            assert (try serve_connection(mut store, srv_fd)) == .Err(Error.StorePoisoned)
+            assert (try run_tcp_server_with_banner(mut store, 19001u16, 1, "ready\n")) == .Err(Error.StorePoisoned)
+        }
+        // Mid-connection poisoning via BOTH serve_connection AND serve_listener_loop:
+        // client sends OP_CREATE_ACCOUNTS over TCP, write fails -> server returns STATUS_ERR and fails StorePoisoned!
+        provide { FaultyWriteFs } {
+            let store2: WalStore = WalStore.open("/poison2.wal", std.os.SyncMode.Stable)?
+            defer store2.close_quiet()
+            let (s2, c2) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move s2)
+            defer std.sys.Net.close_quiet(move c2)
+            let a0: blood_ledger.Account = blood_ledger.Account.new(
+                blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+            )
+            send_wire_frame(c2, WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: encode_accounts_payload([a0])? })?
+            assert (try serve_connection(mut store2, s2)) == .Err(Error.StorePoisoned)
+            let err_reply: WireFrame = recv_wire_frame(c2)? ?? fail Error.WireTruncated
+            assert err_reply.status == STATUS_ERR
+
+            // Also verify serve_listener_loop stops immediately when a connection returns StorePoisoned (even if max_connections == 1)!
+            let store3: WalStore = WalStore.open("/poison3.wal", std.os.SyncMode.Stable)?
+            defer store3.close_quiet()
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(19002u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(19002u16), .None)?
+            defer std.sys.Net.close_quiet(move cli)
+            send_wire_frame(cli, WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: encode_accounts_payload([a0])? })?
+            assert (try serve_listener_loop(mut store3, listener, 1)) == .Err(Error.StorePoisoned)
+        }
+    }
+}
+
+test "WalStore exclusive lock, BatchTooLarge exact boundary, zero duplicate bloat, torn-tail healing, and mid-log corruption" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/nested")?
+        let path: str = "/nested/ledger.wal"
+        let good_len: u64 = 0
+        let snap_before: Vec<blood_ledger.Account> = []
+        {
+            let store: WalStore = WalStore.open(path, std.os.SyncMode.Stable)?
+            defer store.close_quiet()
+            // Exclusive lock blocks second concurrent open
+            match try WalStore.open(path, std.os.SyncMode.Stable) {
+                .Ok(dup) => { dup.close_quiet(); assert false }
+                .Err(_) => {}
+            }
+
+            // BatchTooLarge exact boundary: exact WAL_MAX_BATCH_ITEMS succeeds (all zero-id rejected per-item, NOT BatchTooLarge); +1 rejected!
+            let a_zero: blood_ledger.Account = blood_ledger.Account.new(
+                blood_ledger.U128_ZERO, 840u32, 100u16, blood_ledger.AccountFlags.none(), 99999,
+            )
+            let exact_a: Vec<blood_ledger.Account> = Vec.filled(blood_ledger.WAL_MAX_BATCH_ITEMS, a_zero)
+            assert store.create_accounts(exact_a)?.len() == blood_ledger.WAL_MAX_BATCH_ITEMS
+            exact_a.push(a_zero)
+            assert (try store.create_accounts(exact_a)) == .Err(Error.BatchTooLarge)
+            let t_zero: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128_ZERO, blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128_ONE, 840u32, 1u16, 99999,
+            )
+            let exact_t: Vec<blood_ledger.Transfer> = Vec.filled(blood_ledger.WAL_MAX_BATCH_ITEMS, t_zero)
+            assert store.post_transfers(exact_t)?.len() == blood_ledger.WAL_MAX_BATCH_ITEMS
+            exact_t.push(t_zero)
+            assert (try store.post_transfers(exact_t)) == .Err(Error.BatchTooLarge)
+
+            let a1: blood_ledger.Account = blood_ledger.Account.new(
+                blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 1,
+            )
+            let a2: blood_ledger.Account = blood_ledger.Account.new(
+                blood_ledger.U128.from_u64(2), 840u32, 200u16,
+                blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 2,
+            )
+            assert store.create_accounts([a1, a2])?.is_empty()
+            let wal_after_accts: u64 = store.wal_bytes()
+            assert store.create_accounts([a1, a2])?.is_empty()
+            assert store.wal_bytes() == wal_after_accts
+
+            let tx1: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128.from_u64(50_000), 840u32, 1u16, 10,
+            )
+            assert store.post_transfers([tx1])?.is_empty()
+            good_len = store.wal_bytes()
+            assert store.post_transfers([tx1])?.is_empty()
+            assert store.wal_bytes() == good_len
+            snap_before = store.snapshot_accounts()?
+        }
+        {
+            let s_close: WalStore = WalStore.open(path, std.os.SyncMode.Stable)?
+            s_close.close()?
+        }
+
+        // Torn tail write healed cleanly on reopen
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, good_len, b"BLWL\x02\x04\x00\x00\x03\x00\x00\x00")?
+        }
+        {
+            let rec: WalStore = WalStore.open(path, std.os.SyncMode.Stable)?
+            defer rec.close_quiet()
+            assert rec.recovery().truncated_torn_tail && rec.wal_bytes() == good_len
+            assert rec.snapshot_accounts()? == snap_before
+        }
+
+        // Mid-log header length corruption fails recovery hard!
+        {
+            let raw: Vec<u8> = std.sys.Fs.read(path)?
+            raw[21] = raw[21] ^ 0x01u8
+            std.sys.Fs.write(path, raw)?
+        }
+        match try WalStore.open(path, std.os.SyncMode.Stable) {
+            .Ok(bad) => { bad.close_quiet(); assert false }
+            .Err(Error.Ledger(_)) => {}
+            .Err(_) => { assert false }
+        }
+    }
+}
+
+test "handle_wire_request, serve_connection, and tcp_roundtrip enforce all opcode, timestamp, timeout, and error rules" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let store: WalStore = WalStore.open("/srv.wal", std.os.SyncMode.Ordered)?
+        defer store.close_quiet()
+
+        // 1. Direct handle_wire_request negative guards
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_PING, status: STATUS_ERR, payload: [] })) == .Err(Error.WireCorrupt)
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_PING, status: STATUS_OK, payload: b"x" })) == .Err(Error.WireCorrupt)
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_VERIFY_INVARIANTS, status: STATUS_OK, payload: b"x" })) == .Err(Error.WireCorrupt)
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_EXPIRE_PENDING, status: STATUS_OK, payload: b"x" })) == .Err(Error.WireCorrupt)
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_LOOKUP_ACCOUNT, status: STATUS_OK, payload: b"short" })) == .Err(Error.WireCorrupt)
+        assert (try handle_wire_request(mut store, WireFrame { op: 99u8, status: STATUS_OK, payload: [] })) == .Err(Error.UnsupportedOp(99u8))
+
+        // Client non-zero timestamp on OP_CREATE_ACCOUNTS rejected!
+        let bad_a: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 7)
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: encode_accounts_payload([bad_a])? }))
+            == .Err(Error.ClientTimestampForbidden)
+
+        // Create 2 accounts -> server assigns exact timestamps 1 and 2 (kills i + 1 -> i + 2!)
+        let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+        let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+        let r_a: WireFrame = handle_wire_request(mut store, WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: encode_accounts_payload([a1, a2])? })?
+        assert decode_batch_errors(r_a.payload)?.is_empty()
+        assert (store.get_account(blood_ledger.U128.from_u64(1))? ?? fail Error.WireCorrupt).timestamp == 1
+        assert (store.get_account(blood_ledger.U128.from_u64(2))? ?? fail Error.WireCorrupt).timestamp == 2
+
+        // Exact timeout == MAX_TRANSFER_TIMEOUT succeeds (assigned ts == 3!); MAX_TRANSFER_TIMEOUT + 1 fails TimeoutTooLarge!
+        let ok_to: blood_ledger.Transfer = blood_ledger.Transfer {
+            flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+            timeout: MAX_TRANSFER_TIMEOUT,
+            ..blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128.from_u64(100), 840u32, 1u16, 0,
+            )
+        }
+        let r_t: WireFrame = handle_wire_request(mut store, WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload: encode_transfers_payload([ok_to])? })?
+        assert decode_batch_errors(r_t.payload)?.is_empty()
+        assert store.last_timestamp()? == 3
+
+        let bad_to: blood_ledger.Transfer = blood_ledger.Transfer {
+            id: blood_ledger.U128.from_u64(11),
+            timeout: MAX_TRANSFER_TIMEOUT + 1,
+            ..ok_to
+        }
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload: encode_transfers_payload([bad_to])? }))
+            == .Err(Error.TimeoutTooLarge)
+
+        // Client non-zero timestamp on OP_POST_TRANSFERS rejected!
+        let bad_ts_tx: blood_ledger.Transfer = blood_ledger.Transfer {
+            id: blood_ledger.U128.from_u64(12),
+            timestamp: 99,
+            ..ok_to
+        }
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload: encode_transfers_payload([bad_ts_tx])? }))
+            == .Err(Error.ClientTimestampForbidden)
+
+        // Premature EOF mid-header -> WireTruncated (kills recv_exact got == 0!)
+        let (seof, ceof) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move seof)
+        defer std.sys.Net.close_quiet(move ceof)
+        std.sys.Net.send(ceof, b"TGBD")?
+        std.sys.Net.shutdown_write(ceof)?
+        assert (try recv_wire_frame(seof)) == .Err(Error.WireTruncated)
+
+        // 2. tcp_roundtrip verifies matching op, mismatched op -> WireCorrupt, and STATUS_ERR -> RemoteError
+        let (s1, c1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        defer std.sys.Net.close_quiet(move c1)
+        send_wire_frame(s1, WireFrame { op: OP_PING, status: STATUS_OK, payload: b"PONG" })?
+        let rt_ok: WireFrame = tcp_roundtrip(c1, OP_PING, [])?
+        assert rt_ok.payload == b"PONG"
+
+        send_wire_frame(s1, WireFrame { op: OP_LOOKUP_ACCOUNT, status: STATUS_OK, payload: [] })?
+        assert (try tcp_roundtrip(c1, OP_PING, [])) == .Err(Error.WireCorrupt)
+
+        send_wire_frame(s1, WireFrame { op: OP_PING, status: STATUS_ERR, payload: b"ERR_UNSUPPORTED_OP" })?
+        assert (try tcp_roundtrip(c1, OP_PING, [])) == .Err(Error.RemoteError("ERR_UNSUPPORTED_OP"))
+
+        // 3. Full serve_connection with valid op + error op + malformed client isolation
+        let (s2, c2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s2)
+        defer std.sys.Net.close_quiet(move c2)
+        send_wire_frame(c2, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        send_wire_frame(c2, WireFrame { op: 99u8, status: STATUS_OK, payload: [] })?
+        std.sys.Net.shutdown_write(c2)?
+        assert serve_connection(mut store, s2)? == 2
+        assert (recv_wire_frame(c2)? ?? fail Error.WireTruncated).payload == b"PONG"
+        let r99: WireFrame = recv_wire_frame(c2)? ?? fail Error.WireTruncated
+        assert r99.status == STATUS_ERR && r99.payload == b"ERR_UNSUPPORTED_OP"
+
+        // 4. serve_listener_loop enforces exact max_connections == 1 (kills >= -> >, && -> ||!)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(19003u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let cli1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(19003u16), .None)?
+        defer std.sys.Net.close_quiet(move cli1)
+        let cli2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(19003u16), .None)?
+        defer std.sys.Net.close_quiet(move cli2)
+        send_wire_frame(cli1, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        std.sys.Net.shutdown_write(cli1)?
+        send_wire_frame(cli2, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        std.sys.Net.shutdown_write(cli2)?
+        assert serve_listener_loop(mut store, listener, 1)? == 1
+        assert (recv_wire_frame(cli1)? ?? fail Error.WireTruncated).payload == b"PONG"
+    }
+}
+
+test "VOPR Rng bounds, config validation, zero-fault toggles, and full determinism" {
+    let r: Rng = Rng.new(1)
+    assert r.pick(0) == 0 && r.pick(1) == 0
+
+    // accounts < 2 fails InvalidArgs; accounts == 2 succeeds!
+    assert (try run_vopr(VoprConfig { seed: 1, operations: 10, accounts: 1 })) is .Err(Error.InvalidArgs(_))
+    let min_rep: VoprReport = run_vopr(VoprConfig {
+        seed: 7, operations: 30, accounts: 2,
+        crash_every: 0, drop_packet_every: 0, dup_packet_every: 0, bitflip_probe_every: 0,
+    })?
+    assert min_rep.crashes_recovered == 0 && min_rep.packets_dropped == 0
+        && min_rep.duplicates_replayed == 0 && min_rep.bitflips_caught == 0
+        && min_rep.final_debits_posted == min_rep.final_credits_posted
+
+    // Determinism + every fault class triggered + exact golden trace pin (seed=42, ops=600)
+    let golden: VoprReport = run_vopr(VoprConfig { seed: 42, operations: 600 })?
+    let golden2: VoprReport = run_vopr(VoprConfig { seed: 42, operations: 600 })?
+    assert golden == golden2
+    assert golden.transfers_committed == 326
+        && golden.transfers_rejected == 217
+        && golden.packets_dropped == 43
+        && golden.duplicates_replayed == 57
+        && golden.crashes_recovered == 1
+        && golden.torn_tails_healed == 1
+        && golden.bitflips_caught == 2
+        && golden.conservation_checks == 2
+        && golden.final_debits_posted == golden.final_credits_posted
+        && golden.final_debits_posted.lo == 1409877
+        && golden.final_wal_bytes == 45740
+        && golden.trace_hash == 13951576215955462393
+
+    let cfg: VoprConfig = VoprConfig {
+        seed: 20261230,
+        operations: 300,
+        accounts: 10,
+        crash_every: 60,
+        drop_packet_every: 12,
+        dup_packet_every: 10,
+        bitflip_probe_every: 100,
+    }
+    let r1: VoprReport = run_vopr(cfg)?
+    let r2: VoprReport = run_vopr(cfg)?
+    assert r1 == r2
+    assert r1.crashes_recovered > 0 && r1.torn_tails_healed > 0
+        && r1.bitflips_caught > 0 && r1.duplicates_replayed > 0 && r1.packets_dropped > 0
+        && r1.transfers_committed > 0 && r1.transfers_rejected > 0
+        && r1.final_debits_posted == r1.final_credits_posted
+        && r1.trace_hash != 0
+}
+
+test "VOPR seeded crash/network/bitflip fault sweep proves zero violations" (seed: u64) {
+    let rep: VoprReport = run_vopr(VoprConfig {
+        seed: seed + 1,
+        operations: 150,
+        accounts: 8,
+        crash_every: 40,
+        drop_packet_every: 10,
+        dup_packet_every: 8,
+        bitflip_probe_every: 70,
+    })?
+    assert rep.final_debits_posted == rep.final_credits_posted
+    assert rep.conservation_checks >= 1
+}

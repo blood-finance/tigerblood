@@ -1,0 +1,16 @@
+Package {
+    name: "tigerblood"
+    version: "0.1.0"
+    entry: "tigerblood.main"
+    caps: [.Fs, .Net, .Clock, .Stdio, .Env]
+    deps: [
+        Dep {
+            name: "blood_ledger"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-ledger"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+    ]
+}

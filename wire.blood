@@ -1,0 +1,378 @@
+namespace tigerblood
+
+/// Compact binary wire protocol magic: "TGBL".
+/// Layout: `[magic: 4B][version: 1B][op: 1B][status: 1B][reserved: 1B][payload_len: u32 LE][payload: N][crc32: u32 LE]`.
+pub const WIRE_MAGIC: [u8; 4] = b"TGBL"
+pub const WIRE_VERSION: u8 = 1
+pub const WIRE_HEADER_LEN: u64 = 12
+pub const WIRE_TRAILER_LEN: u64 = 4
+pub const WIRE_MAX_PAYLOAD: u64 = 4_194_304
+
+pub const OP_PING: u8 = 1
+pub const OP_CREATE_ACCOUNTS: u8 = 2
+pub const OP_POST_TRANSFERS: u8 = 3
+pub const OP_LOOKUP_ACCOUNT: u8 = 4
+pub const OP_VERIFY_INVARIANTS: u8 = 5
+pub const OP_EXPIRE_PENDING: u8 = 6
+
+pub const STATUS_OK: u8 = 0
+pub const STATUS_ERR: u8 = 1
+
+/// Decoded TigerBlood wire envelope (pure `caps`-free codec).
+@derive(Eq, Show)
+pub struct WireFrame {
+    pub op: u8
+    pub status: u8
+    pub payload: Vec<u8>
+}
+
+/// Typed per-item batch error returned over the wire (`index` + `blood_ledger.Error`).
+@derive(Copy, Eq, Show)
+pub struct WireBatchError {
+    pub index: u64
+    pub error_code: u16
+}
+
+/// Validates a 12-byte wire frame header and returns its `payload_len` before payload reads/allocation.
+pub fn validate_wire_header(hdr: [u8]) -> u64 fails { Error } {
+    if hdr.len() < WIRE_HEADER_LEN {
+        fail Error.WireTruncated
+    }
+    if hdr[0] != WIRE_MAGIC[0]
+        || hdr[1] != WIRE_MAGIC[1]
+        || hdr[2] != WIRE_MAGIC[2]
+        || hdr[3] != WIRE_MAGIC[3]
+        || hdr[4] != WIRE_VERSION
+    {
+        fail Error.WireCorrupt
+    }
+    let status: u8 = hdr[6]
+    let reserved: u8 = hdr[7]
+    if (status != STATUS_OK && status != STATUS_ERR) || reserved != 0u8 {
+        fail Error.WireCorrupt
+    }
+    let payload_len: u64 = wire_load_u32_le(hdr, 8).to_u64()
+    if payload_len > WIRE_MAX_PAYLOAD {
+        fail Error.WirePayloadTooLarge
+    }
+    payload_len
+}
+
+/// Encodes one CRC-32 framed `TGBL` message into `out`, failing if `payload.len() > WIRE_MAX_PAYLOAD`.
+pub fn encode_wire_frame(
+    op: u8,
+    status: u8,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if payload.len() > WIRE_MAX_PAYLOAD {
+        fail Error.WirePayloadTooLarge
+    }
+    if status != STATUS_OK && status != STATUS_ERR {
+        fail Error.WireCorrupt
+    }
+    let start: u64 = out.len()
+    out.push_bytes(WIRE_MAGIC)
+    out.push_byte(WIRE_VERSION)
+    out.push_byte(op)
+    out.push_byte(status)
+    out.push_byte(0u8)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    let end: u64 = out.len()
+    let crc: u32 = blood_ledger.crc32_ieee(out.view_range(start, end))
+    out.push_u32_le(crc)
+}
+
+/// Decodes and CRC-verifies one exact `TGBL` frame (rejecting truncated, trailing, or malformed headers).
+pub fn decode_wire_frame(data: [u8]) -> WireFrame fails { Error } {
+    if data.len() < WIRE_HEADER_LEN + WIRE_TRAILER_LEN {
+        fail Error.WireTruncated
+    }
+    let payload_len: u64 = validate_wire_header(data[0..WIRE_HEADER_LEN])?
+    let op: u8 = data[5]
+    let status: u8 = data[6]
+    let body_end: u64 = WIRE_HEADER_LEN + payload_len
+    let total_len: u64 = body_end + WIRE_TRAILER_LEN
+    if data.len() < total_len {
+        fail Error.WireTruncated
+    }
+    if data.len() > total_len {
+        fail Error.WireCorrupt
+    }
+    let want_crc: u32 = wire_load_u32_le(data, body_end)
+    let got_crc: u32 = blood_ledger.crc32_ieee(data[0..body_end])
+    if got_crc != want_crc {
+        fail Error.WireChecksumMismatch
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in WIRE_HEADER_LEN..body_end {
+        payload.push(data[i])
+    }
+    WireFrame { op, status, payload }
+}
+
+/// Encodes an account batch as `[count: u32 LE][32B account * count]` (preserves flags & timestamps).
+pub fn encode_accounts_payload(batch: [blood_ledger.Account]) -> Vec<u8> fails { Error } {
+    if batch.len() > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + batch.len() * 32)
+    out.push_u32_le(batch.len().to_u32())
+    for i in 0..batch.len() {
+        let a: blood_ledger.Account = batch[i]
+        blood_ledger.U128.write_le_into(a.id, mut out)
+        out.push_u32_le(a.ledger)
+        out.push_u16_le(a.code)
+        out.push_u16_le(a.flags.bits)
+        out.push_u64_le(a.timestamp)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_accounts_payload(payload: [u8]) -> Vec<blood_ledger.Account> fails { Error } {
+    if payload.len() < 4 {
+        fail Error.WireTruncated
+    }
+    let count: u64 = wire_load_u32_le(payload, 0).to_u64()
+    if count > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let expected_len: u64 = 4 + count * 32
+    if payload.len() != expected_len {
+        fail Error.WireCorrupt
+    }
+    let accts: Vec<blood_ledger.Account> = Vec.with_capacity(count)
+    let pos: u64 = 4
+    for _ in 0..count {
+        let id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos) catch { e => fail Error.Ledger(e) }
+        let ledger: u32 = wire_load_u32_le(payload, pos + 16)
+        let code: u16 = wire_load_u16_le(payload, pos + 20)
+        let flags: blood_ledger.AccountFlags = blood_ledger.AccountFlags.from_bits(wire_load_u16_le(payload, pos + 22))
+        let timestamp: u64 = wire_load_u64_le(payload, pos + 24)
+        accts.push(blood_ledger.Account.new(id, ledger, code, flags, timestamp))
+        pos += 32
+    }
+    accts
+}
+
+/// Encodes a transfer batch as `[count: u32 LE][104B transfer * count]` (preserves linked chains intact).
+pub fn encode_transfers_payload(batch: [blood_ledger.Transfer]) -> Vec<u8> fails { Error } {
+    if batch.len() > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + batch.len() * 104)
+    out.push_u32_le(batch.len().to_u32())
+    for i in 0..batch.len() {
+        let t: blood_ledger.Transfer = batch[i]
+        blood_ledger.U128.write_le_into(t.id, mut out)
+        blood_ledger.U128.write_le_into(t.debit_account_id, mut out)
+        blood_ledger.U128.write_le_into(t.credit_account_id, mut out)
+        blood_ledger.U128.write_le_into(t.amount, mut out)
+        blood_ledger.U128.write_le_into(t.pending_id, mut out)
+        out.push_u32_le(t.ledger)
+        out.push_u16_le(t.code)
+        out.push_u16_le(t.flags.bits)
+        out.push_u64_le(t.timeout)
+        out.push_u64_le(t.timestamp)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_transfers_payload(payload: [u8]) -> Vec<blood_ledger.Transfer> fails { Error } {
+    if payload.len() < 4 {
+        fail Error.WireTruncated
+    }
+    let count: u64 = wire_load_u32_le(payload, 0).to_u64()
+    if count > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.BatchTooLarge
+    }
+    let expected_len: u64 = 4 + count * 104
+    if payload.len() != expected_len {
+        fail Error.WireCorrupt
+    }
+    let txs: Vec<blood_ledger.Transfer> = Vec.with_capacity(count)
+    let pos: u64 = 4
+    for _ in 0..count {
+        let id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos) catch { e => fail Error.Ledger(e) }
+        let debit_account_id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos + 16) catch { e => fail Error.Ledger(e) }
+        let credit_account_id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos + 32) catch { e => fail Error.Ledger(e) }
+        let amount: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos + 48) catch { e => fail Error.Ledger(e) }
+        let pending_id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, pos + 64) catch { e => fail Error.Ledger(e) }
+        let ledger: u32 = wire_load_u32_le(payload, pos + 80)
+        let code: u16 = wire_load_u16_le(payload, pos + 84)
+        let flags: blood_ledger.TransferFlags = blood_ledger.TransferFlags.from_bits(wire_load_u16_le(payload, pos + 86))
+        let timeout: u64 = wire_load_u64_le(payload, pos + 88)
+        let timestamp: u64 = wire_load_u64_le(payload, pos + 96)
+        txs.push(blood_ledger.Transfer {
+            id,
+            debit_account_id,
+            credit_account_id,
+            amount,
+            pending_id,
+            ledger,
+            code,
+            flags,
+            timeout,
+            timestamp,
+        })
+        pos += 104
+    }
+    txs
+}
+
+/// Encodes an account lookup reply (1B found flag + exact 96B account balances & metadata).
+pub fn encode_account_reply(acct: Option<blood_ledger.Account>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(112)
+    match acct {
+        .None => { out.push_byte(0u8) }
+        .Some(a) => {
+            out.push_byte(1u8)
+            blood_ledger.U128.write_le_into(a.id, mut out)
+            out.push_u32_le(a.ledger)
+            out.push_u16_le(a.code)
+            out.push_u16_le(a.flags.bits)
+            blood_ledger.U128.write_le_into(a.debits_pending, mut out)
+            blood_ledger.U128.write_le_into(a.debits_posted, mut out)
+            blood_ledger.U128.write_le_into(a.credits_pending, mut out)
+            blood_ledger.U128.write_le_into(a.credits_posted, mut out)
+            out.push_u64_le(a.timestamp)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_account_reply(payload: [u8]) -> Option<blood_ledger.Account> fails { Error } {
+    if payload.len() == 0 {
+        fail Error.WireTruncated
+    }
+    if payload[0] == 0u8 {
+        if payload.len() != 1 { fail Error.WireCorrupt }
+        return .None
+    }
+    if payload[0] != 1u8 {
+        fail Error.WireCorrupt
+    }
+    if payload.len() != 97 {
+        fail Error.WireCorrupt
+    }
+    let id: blood_ledger.U128 = blood_ledger.U128.read_le(payload, 1) catch { e => fail Error.Ledger(e) }
+    let ledger: u32 = wire_load_u32_le(payload, 17)
+    let code: u16 = wire_load_u16_le(payload, 21)
+    let flags: blood_ledger.AccountFlags = blood_ledger.AccountFlags.from_bits(wire_load_u16_le(payload, 23))
+    let debits_pending: blood_ledger.U128 = blood_ledger.U128.read_le(payload, 25) catch { e => fail Error.Ledger(e) }
+    let debits_posted: blood_ledger.U128 = blood_ledger.U128.read_le(payload, 41) catch { e => fail Error.Ledger(e) }
+    let credits_pending: blood_ledger.U128 = blood_ledger.U128.read_le(payload, 57) catch { e => fail Error.Ledger(e) }
+    let credits_posted: blood_ledger.U128 = blood_ledger.U128.read_le(payload, 73) catch { e => fail Error.Ledger(e) }
+    let timestamp: u64 = wire_load_u64_le(payload, 89)
+    .Some(blood_ledger.Account {
+        id,
+        ledger,
+        code,
+        flags,
+        debits_pending,
+        debits_posted,
+        credits_pending,
+        credits_posted,
+        timestamp,
+    })
+}
+
+/// Encodes EVERY per-item `BatchError` (`[count: u32 LE]([index: u64 LE][error_code: u16 LE])*`).
+pub fn encode_batch_errors(errs: [blood_ledger.BatchError]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + errs.len() * 10)
+    out.push_u32_le(errs.len().to_u32())
+    for e in errs {
+        out.push_u64_le(e.index)
+        out.push_u16_le(ledger_error_code(e.error))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a per-item `BatchError` response payload from `OP_CREATE_ACCOUNTS` / `OP_POST_TRANSFERS`.
+pub fn decode_batch_errors(payload: [u8]) -> Vec<WireBatchError> fails { Error } {
+    if payload.len() < 4 {
+        fail Error.WireTruncated
+    }
+    let count: u64 = wire_load_u32_le(payload, 0).to_u64()
+    if count > blood_ledger.WAL_MAX_BATCH_ITEMS {
+        fail Error.WireCorrupt
+    }
+    if payload.len() != 4 + count * 10 {
+        fail Error.WireCorrupt
+    }
+    let out: Vec<WireBatchError> = Vec.with_capacity(count)
+    let pos: u64 = 4
+    for _ in 0..count {
+        let index: u64 = wire_load_u64_le(payload, pos)
+        let error_code: u16 = wire_load_u16_le(payload, pos + 8)
+        out.push(WireBatchError { index, error_code })
+        pos += 10
+    }
+    out
+}
+
+/// Stable numeric wire code for each `blood_ledger.Error` variant.
+pub fn ledger_error_code(err: blood_ledger.Error) -> u16 {
+    match err {
+        .ZeroId => 1u16
+        .ZeroTimestamp => 2u16
+        .ZeroLedger => 3u16
+        .ZeroCode => 4u16
+        .AccountExistsDiff => 5u16
+        .AccountNotFound => 6u16
+        .AccountsMustBeDifferent => 7u16
+        .LedgerMismatch => 8u16
+        .AccountClosed => 9u16
+        .AccountHasPending => 37u16
+        .ExceedsCredits => 10u16
+        .ExceedsDebits => 11u16
+        .Overflow => 12u16
+        .Underflow => 13u16
+        .TransferExistsDiff => 14u16
+        .PendingNotFound => 15u16
+        .PendingNotPending => 16u16
+        .PendingAlreadyPosted => 17u16
+        .PendingAlreadyVoided => 18u16
+        .PendingExpired => 19u16
+        .PendingAmountExceeded => 20u16
+        .PendingAccountMismatch => 21u16
+        .PendingLedgerMismatch => 22u16
+        .PendingCodeMismatch => 23u16
+        .InvalidFlags => 24u16
+        .InvalidTimeout => 25u16
+        .InvalidVoidAmount => 26u16
+        .LinkedEventFailed => 27u16
+        .LinkedEventChainOpen => 28u16
+        .TimestampMustAdvance => 29u16
+        .InitialBalancesMustBeZero => 30u16
+        .ConservationViolation => 31u16
+        .CorruptWalFrame => 32u16
+        .InvalidWalChecksum => 33u16
+        .InvalidWalSequence => 34u16
+        .TruncatedWalFrame => 35u16
+        .UnsupportedWalVersion => 36u16
+    }
+}
+
+pub fn wire_load_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+pub fn wire_load_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+pub fn wire_load_u64_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+        | (data[at + 4].to_u64() << 32)
+        | (data[at + 5].to_u64() << 40)
+        | (data[at + 6].to_u64() << 48)
+        | (data[at + 7].to_u64() << 56)
+}

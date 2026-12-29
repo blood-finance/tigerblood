@@ -1,0 +1,262 @@
+namespace tigerblood
+
+/// Dispatches one decoded `WireFrame` request against a durable `WalStore` and returns the reply frame.
+/// Enforces server-assigned monotonic timestamps on `CreateAccounts` / `PostTransfers` (clients MUST
+/// send `timestamp == 0`), bounds pending transfer timeouts, validates payload lengths strictly,
+/// and returns full per-item `(index, error_code)` batch errors.
+pub fn handle_wire_request(
+    mut store: WalStore,
+    req: WireFrame,
+) -> WireFrame needs { std.sys.Fs } fails { Error } {
+    if store.is_poisoned() {
+        fail Error.StorePoisoned
+    }
+    if req.status != STATUS_OK {
+        fail Error.WireCorrupt
+    }
+    if req.op == OP_PING {
+        if !req.payload.is_empty() {
+            fail Error.WireCorrupt
+        }
+        let pong: Vec<u8> = b"PONG"
+        return WireFrame { op: OP_PING, status: STATUS_OK, payload: pong }
+    }
+    if req.op == OP_CREATE_ACCOUNTS {
+        let raw_accts: Vec<blood_ledger.Account> = decode_accounts_payload(req.payload)?
+        let base_ts: u64 = store.last_timestamp()?
+        let stamped: Vec<blood_ledger.Account> = Vec.with_capacity(raw_accts.len())
+        for i in 0..raw_accts.len() {
+            let a: blood_ledger.Account = raw_accts[i]
+            if a.timestamp != 0 {
+                fail Error.ClientTimestampForbidden
+            }
+            let ts: u64 = base_ts.checked_add(i + 1) catch { _ => fail Error.Ledger(blood_ledger.Error.Overflow) }
+            stamped.push(blood_ledger.Account { timestamp: ts, ..a })
+        }
+        let errs: Vec<blood_ledger.BatchError> = store.create_accounts(stamped)?
+        return WireFrame {
+            op: OP_CREATE_ACCOUNTS,
+            status: STATUS_OK,
+            payload: encode_batch_errors(errs),
+        }
+    }
+    if req.op == OP_POST_TRANSFERS {
+        let raw_txs: Vec<blood_ledger.Transfer> = decode_transfers_payload(req.payload)?
+        let base_ts: u64 = store.last_timestamp()?
+        let stamped: Vec<blood_ledger.Transfer> = Vec.with_capacity(raw_txs.len())
+        for i in 0..raw_txs.len() {
+            let t: blood_ledger.Transfer = raw_txs[i]
+            if t.timestamp != 0 {
+                fail Error.ClientTimestampForbidden
+            }
+            if t.timeout > MAX_TRANSFER_TIMEOUT {
+                fail Error.TimeoutTooLarge
+            }
+            let ts: u64 = base_ts.checked_add(i + 1) catch { _ => fail Error.Ledger(blood_ledger.Error.Overflow) }
+            stamped.push(blood_ledger.Transfer { timestamp: ts, ..t })
+        }
+        let errs: Vec<blood_ledger.BatchError> = store.post_transfers(stamped)?
+        return WireFrame {
+            op: OP_POST_TRANSFERS,
+            status: STATUS_OK,
+            payload: encode_batch_errors(errs),
+        }
+    }
+    if req.op == OP_LOOKUP_ACCOUNT {
+        if req.payload.len() != 16 {
+            fail Error.WireCorrupt
+        }
+        let id: blood_ledger.U128 = blood_ledger.U128.read_le(req.payload, 0) catch {
+            e => fail Error.Ledger(e)
+        }
+        let found: Option<blood_ledger.Account> = store.get_account(id)?
+        return WireFrame {
+            op: OP_LOOKUP_ACCOUNT,
+            status: STATUS_OK,
+            payload: encode_account_reply(found),
+        }
+    }
+    if req.op == OP_VERIFY_INVARIANTS {
+        if !req.payload.is_empty() {
+            fail Error.WireCorrupt
+        }
+        let summaries: Vec<blood_ledger.LedgerConservation> = store.verify_invariants()?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        out.push_u64_le(summaries.len())
+        return WireFrame {
+            op: OP_VERIFY_INVARIANTS,
+            status: STATUS_OK,
+            payload: std.bytes.Bytes.into_vec(move out),
+        }
+    }
+    if req.op == OP_EXPIRE_PENDING {
+        if !req.payload.is_empty() {
+            fail Error.WireCorrupt
+        }
+        let now_ts: u64 = store.last_timestamp()?.checked_add(1) catch {
+            _ => fail Error.Ledger(blood_ledger.Error.Overflow)
+        }
+        let expired: u64 = store.expire_pending(now_ts)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+        out.push_u64_le(expired)
+        return WireFrame {
+            op: OP_EXPIRE_PENDING,
+            status: STATUS_OK,
+            payload: std.bytes.Bytes.into_vec(move out),
+        }
+    }
+    fail Error.UnsupportedOp(req.op)
+}
+
+/// Maps internal server errors to opaque bounded wire error strings (never leaks host paths).
+priv fn opaque_wire_error(e: Error) -> str {
+    match e {
+        .StorePoisoned => "ERR_STORAGE_POISONED"
+        .Io(_) => "ERR_STORAGE_UNAVAILABLE"
+        .BatchTooLarge => "ERR_BATCH_TOO_LARGE"
+        .ClientTimestampForbidden => "ERR_CLIENT_TIMESTAMP_FORBIDDEN"
+        .TimeoutTooLarge => "ERR_TIMEOUT_TOO_LARGE"
+        .WireCorrupt => "ERR_WIRE_CORRUPT"
+        .WireTruncated => "ERR_WIRE_TRUNCATED"
+        .WirePayloadTooLarge => "ERR_PAYLOAD_TOO_LARGE"
+        .WireChecksumMismatch => "ERR_CHECKSUM_MISMATCH"
+        .UnsupportedOp(_) => "ERR_UNSUPPORTED_OP"
+        .Ledger(_) => "ERR_LEDGER_REJECTED"
+        .RemoteError(_) => "ERR_REMOTE"
+        .VoprViolation(_) => "ERR_INTERNAL"
+        .InvalidArgs(_) => "ERR_INVALID_ARGS"
+    }
+}
+
+/// Reads exactly `n` bytes from a TCP socket into `into`, failing `WireTruncated` on premature EOF.
+priv fn recv_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64) needs { std.sys.Net } fails { Error } {
+    let target: u64 = into.len() + n
+    while into.len() < target {
+        let remain: u64 = target - into.len()
+        let got: u64 = std.sys.Net.recv_upto(fd, mut into, remain) catch {
+            e => fail Error.Io("$e")
+        }
+        if got == 0 {
+            fail Error.WireTruncated
+        }
+    }
+}
+
+/// Reads one complete CRC-32 framed `WireFrame` from a TCP socket, validating header magic,
+/// version, status, reserved byte, and `WIRE_MAX_PAYLOAD` BEFORE reading the payload.
+/// Returns `.None` on clean EOF before the header begins.
+pub fn recv_wire_frame(fd: std.os.Fd) -> Option<WireFrame> needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let first: u64 = std.sys.Net.recv_upto(fd, mut buf, WIRE_HEADER_LEN) catch {
+        e => fail Error.Io("$e")
+    }
+    if first == 0 {
+        return .None
+    }
+    if first < WIRE_HEADER_LEN {
+        recv_exact(fd, mut buf, WIRE_HEADER_LEN - first)?
+    }
+    let payload_len: u64 = validate_wire_header(buf.view_range(0, WIRE_HEADER_LEN))?
+    recv_exact(fd, mut buf, payload_len + WIRE_TRAILER_LEN)?
+    .Some(decode_wire_frame(buf)?)
+}
+
+/// Sends one framed `WireFrame` over a TCP socket.
+pub fn send_wire_frame(fd: std.os.Fd, frame: WireFrame) needs { std.sys.Net } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.payload.len() + 32)
+    encode_wire_frame(frame.op, frame.status, frame.payload, mut out)?
+    std.sys.Net.send(fd, out) catch { e => fail Error.Io("$e") }
+}
+
+/// Serves all sequential requests on an accepted client socket until EOF.
+pub fn serve_connection(
+    mut store: WalStore,
+    client_fd: std.os.Fd,
+) -> u64 needs { std.sys.Net, std.sys.Fs } fails { Error } {
+    let handled: u64 = 0
+    loop {
+        if store.is_poisoned() {
+            fail Error.StorePoisoned
+        }
+        let maybe_req: Option<WireFrame> = recv_wire_frame(client_fd)?
+        match maybe_req {
+            .None => break
+            .Some(req) => {
+                let req_op: u8 = req.op
+                let reply: WireFrame = handle_wire_request(mut store, req) catch {
+                    e => {
+                        let code_bytes: Vec<u8> = std.bytes.of_str(opaque_wire_error(e))
+                        WireFrame { op: req_op, status: STATUS_ERR, payload: code_bytes }
+                    }
+                }
+                send_wire_frame(client_fd, reply)?
+                handled += 1
+                if store.is_poisoned() {
+                    fail Error.StorePoisoned
+                }
+            }
+        }
+    }
+    handled
+}
+
+/// Binds `127.0.0.1:port`, prints `banner` ONLY after `listen` succeeds, and runs the accept loop.
+/// Per-connection client/wire errors are isolated and dropped without killing the server;
+/// only fatal `Error.StorePoisoned` or listener errors terminate the accept loop.
+pub fn run_tcp_server_with_banner(
+    mut store: WalStore,
+    port: u16,
+    max_connections: u64,
+    banner: str,
+) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port),
+        std.sys.ListenOptions {},
+    ) catch { e => fail Error.Io("$e") }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out(banner) catch { e => fail Error.Io("$e") }
+    serve_listener_loop(mut store, listener, max_connections)?
+}
+
+priv fn serve_listener_loop(
+    mut store: WalStore,
+    listener: std.os.Fd,
+    max_connections: u64,
+) -> u64 needs { std.sys.Net, std.sys.Fs } fails { Error } {
+    let served_conns: u64 = 0
+    loop {
+        if store.is_poisoned() {
+            fail Error.StorePoisoned
+        }
+        if max_connections > 0 && served_conns >= max_connections {
+            break
+        }
+        let client_fd: std.os.Fd = std.sys.Net.accept(listener) catch {
+            e => fail Error.Io("$e")
+        }
+        let conn_res: Result<u64, Error> = try serve_connection(mut store, client_fd)
+        std.sys.Net.close_quiet(move client_fd)
+        served_conns += 1
+        if conn_res is .Err(Error.StorePoisoned) {
+            fail Error.StorePoisoned
+        }
+    }
+    served_conns
+}
+
+/// Lightweight TCP client helper: sends one request, verifies response `op` matches and `status == STATUS_OK`.
+pub fn tcp_roundtrip(fd: std.os.Fd, op: u8, payload: Vec<u8>) -> WireFrame needs { std.sys.Net } fails { Error } {
+    send_wire_frame(fd, WireFrame { op, status: STATUS_OK, payload: payload.clone() })?
+    let reply: WireFrame = match recv_wire_frame(fd)? {
+        .Some(f) => f
+        .None => fail Error.WireTruncated
+    }
+    if reply.op != op {
+        fail Error.WireCorrupt
+    }
+    if reply.status != STATUS_OK {
+        let reason: str = std.text.from_utf8(reply.payload) catch { _ => fail Error.WireCorrupt }
+        fail Error.RemoteError(reason)
+    }
+    reply
+}

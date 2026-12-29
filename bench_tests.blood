@@ -1,0 +1,62 @@
+namespace tigerblood
+
+/// Benchmarks deterministic VOPR fault simulation over the real `WalStore` + wire handler
+/// (500 ops + crashes + torn tails + recovery-mode bit-flip probes + full snapshot diffs).
+pub fn bench_vopr_500_ops(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let seed: u64 = 1
+    while b.step() {
+        let cfg: VoprConfig = VoprConfig {
+            seed,
+            operations: 500,
+            accounts: 12,
+            crash_every: 150,
+            drop_packet_every: 20,
+            dup_packet_every: 15,
+            bitflip_probe_every: 250,
+        }
+        match try run_vopr(cfg) {
+            .Ok(r) => { acc += r.transfers_committed }
+            .Err(_) => { assert false }
+        }
+        seed += 1
+    }
+    acc.black_box()
+}
+
+/// Benchmarks TigerBlood binary wire protocol encode + CRC-32 + decode roundtrip (10 transfers/frame).
+/// Measures pure wire codec throughput (does NOT include disk fsync latency).
+pub fn bench_wire_frame_roundtrip_10(mut b: std.perf.Bencher) -> u64 {
+    let batch: Vec<blood_ledger.Transfer> = []
+    for i in 0..10 {
+        let id: u64 = i + 1
+        batch.push(blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(id),
+            blood_ledger.U128.from_u64(1),
+            blood_ledger.U128.from_u64(2),
+            blood_ledger.U128.from_u64(1000 + i),
+            840u32,
+            1u16,
+            0,
+        ))
+    }
+    let acc: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    while b.step() {
+        out.clear()
+        match try encode_transfers_payload(batch) {
+            .Ok(payload) => match try encode_wire_frame(OP_POST_TRANSFERS, STATUS_OK, payload, mut out) {
+                .Ok(_) => match try decode_wire_frame(out) {
+                    .Ok(f) => match try decode_transfers_payload(f.payload) {
+                        .Ok(txs) => { acc += txs.len() }
+                        .Err(_) => { assert false }
+                    }
+                    .Err(_) => { assert false }
+                }
+                .Err(_) => { assert false }
+            }
+            .Err(_) => { assert false }
+        }
+    }
+    acc.black_box()
+}

@@ -1,0 +1,199 @@
+namespace tigerblood
+
+priv fn print_usage() needs { std.sys.Stdio } fails { Error } {
+    let usage: str = """
+tigerblood v0.1.0 — TigerBeetle-inspired accounting server & VOPR fault simulator in Blood
+Usage:
+  tigerblood sim [--seed N] [--ops N]        Run deterministic VOPR crash/network fault simulator
+  tigerblood start [--data PATH] [--port N]  Start single-node durable WAL TCP ledger server
+  tigerblood ping [--port N]                 Ping a running tigerblood TCP server
+  tigerblood smoke [--port N]                Run an end-to-end client smoke batch against a live server
+"""
+    std.sys.Stdio.write_out(usage) catch { e => fail Error.Io("$e") }
+}
+
+priv fn parse_u16_port(raw: str) -> u16 fails { Error } {
+    let p: u64 = std.num.parse_u64(raw) catch { _ => fail Error.InvalidArgs("invalid --port") }
+    if p == 0 || p > 65_535 {
+        fail Error.InvalidArgs("port out of range (1..65535)")
+    }
+    p.to_u16()
+}
+
+priv fn parse_port_only_args(args: Vec<str>, default_port: u16) -> u16 fails { Error } {
+    let port: u16 = default_port
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--port" {
+            if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --port") }
+            port = parse_u16_port(args[i + 1])?
+            i += 2
+        } else {
+            fail Error.InvalidArgs("unknown flag: ${args[i]}")
+        }
+    }
+    port
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Error } {
+    if args.is_empty() {
+        print_usage()?
+        return 0u8
+    }
+    let cmd: str = args[0]
+    if cmd == "sim" {
+        let seed: u64 = 42
+        let ops: u64 = 25_000
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--seed" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --seed") }
+                seed = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --seed") }
+                i += 2
+            } else if args[i] == "--ops" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --ops") }
+                ops = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --ops") }
+                i += 2
+            } else {
+                fail Error.InvalidArgs("unknown flag for sim: ${args[i]}")
+            }
+        }
+        let t0: u64 = std.perf.now_ns()
+        let rep: VoprReport = run_vopr(VoprConfig { seed, operations: ops })?
+        let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+        let summary: str = "tigerblood vopr [PASS] seed=${rep.seed} ops=${rep.operations} elapsed=${elapsed_ms}ms\n"
+        summary.push("  transfers committed : ${rep.transfers_committed} (rejected: ${rep.transfers_rejected})\n")
+        summary.push("  network faults      : ${rep.packets_dropped} dropped, ${rep.duplicates_replayed} duplicate replays\n")
+        summary.push("  storage crashes     : ${rep.crashes_recovered} power-loss recoveries (${rep.torn_tails_healed} torn tails healed, ${rep.bitflips_caught} bit-flips caught)\n")
+        summary.push("  conservation proof  : ${rep.conservation_checks} checks, debits=${rep.final_debits_posted} == credits=${rep.final_credits_posted} (0 violations)\n")
+        summary.push("  durable WAL bytes   : ${rep.final_wal_bytes} (trace_hash=${rep.trace_hash})\n")
+        std.sys.Stdio.write_out(summary) catch { e => fail Error.Io("$e") }
+        return 0u8
+    }
+    if cmd == "start" {
+        let data_path: str = "./tigerblood.wal"
+        let port: u16 = 3000u16
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--data" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --data") }
+                if args[i + 1].starts_with("--") { fail Error.InvalidArgs("invalid --data path starting with --") }
+                data_path = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--port" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --port") }
+                port = parse_u16_port(args[i + 1])?
+                i += 2
+            } else {
+                fail Error.InvalidArgs("unknown flag for start: ${args[i]}")
+            }
+        }
+        let store: WalStore = WalStore.open(data_path, std.os.SyncMode.Stable)?
+        let rec: RecoveryStats = store.recovery()
+        let accts: u64 = match try store.account_count() {
+            .Ok(n) => n
+            .Err(e) => { store.close_quiet(); fail e }
+        }
+        let banner: str = "tigerblood listening on 127.0.0.1:$port (wal=${store.path()}, accounts=$accts, replayed=${rec.records_replayed} records, torn_tail_healed=${rec.truncated_torn_tail})\n"
+        let run_res: Result<u64, Error> = try run_tcp_server_with_banner(mut store, port, 0, banner)
+        store.close_quiet()
+        match run_res {
+            .Ok(_) => return 0u8
+            .Err(e) => fail e
+        }
+    }
+    if cmd == "ping" {
+        let port: u16 = parse_port_only_args(args, 3000u16)?
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => fail Error.Io("$e")
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let reply: WireFrame = tcp_roundtrip(fd, OP_PING, [])?
+        let txt: str = std.text.from_utf8(reply.payload) catch { e => fail Error.Io("$e") }
+        if txt != "PONG" {
+            fail Error.WireCorrupt
+        }
+        std.sys.Stdio.write_out("tigerblood pong: $txt\n") catch { e => fail Error.Io("$e") }
+        return 0u8
+    }
+    if cmd == "smoke" {
+        let port: u16 = parse_port_only_args(args, 3000u16)?
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => fail Error.Io("$e")
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        // Clients pass timestamp=0; server assigns canonical monotonic timestamps.
+        let a1: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0
+        )
+        let a2: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(2),
+            840u32,
+            200u16,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            0,
+        )
+        let r_accts: WireFrame = tcp_roundtrip(fd, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1, a2])?)?
+        let acct_errs: Vec<WireBatchError> = decode_batch_errors(r_accts.payload)?
+        if !acct_errs.is_empty() {
+            std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: create_accounts returned ${acct_errs.len()} error(s)")
+            return 1u8
+        }
+
+        let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(10),
+            blood_ledger.U128.from_u64(1),
+            blood_ledger.U128.from_u64(2),
+            blood_ledger.U128.from_u64(10_000),
+            840u32,
+            1u16,
+            0,
+        )
+        let r_txs: WireFrame = tcp_roundtrip(fd, OP_POST_TRANSFERS, encode_transfers_payload([tx])?)?
+        let tx_errs: Vec<WireBatchError> = decode_batch_errors(r_txs.payload)?
+        if !tx_errs.is_empty() {
+            std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: post_transfers returned ${tx_errs.len()} error(s)")
+            return 1u8
+        }
+
+        let id_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        blood_ledger.U128.write_le_into(blood_ledger.U128.from_u64(2), mut id_buf)
+        let lookup_reply: WireFrame = tcp_roundtrip(fd, OP_LOOKUP_ACCOUNT, std.bytes.Bytes.into_vec(move id_buf))?
+        let acct: Option<blood_ledger.Account> = decode_account_reply(lookup_reply.payload)?
+        let inv_reply: WireFrame = tcp_roundtrip(fd, OP_VERIFY_INVARIANTS, [])?
+        if inv_reply.payload.len() != 8 || wire_load_u64_le(inv_reply.payload, 0) < 1 {
+            std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: verify_invariants failed")
+            return 1u8
+        }
+        match acct {
+            .Some(a) => {
+                if a.credits_posted != blood_ledger.U128.from_u64(10_000) {
+                    std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: account #2 credits_posted=${a.credits_posted} (expected 10000)")
+                    return 1u8
+                }
+                std.sys.Stdio.write_out("tigerblood smoke [PASS]: account #2 credits_posted=${a.credits_posted}\n") catch {
+                    e => fail Error.Io("$e")
+                }
+                return 0u8
+            }
+            .None => {
+                std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: account #2 not found")
+                return 1u8
+            }
+        }
+    }
+    print_usage()?
+    1u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    try {
+        run_cli(args)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("tigerblood error: $e")
+            1u8
+        }
+    }
+}

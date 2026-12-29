@@ -1,0 +1,469 @@
+namespace tigerblood
+
+/// SplitMix64 deterministic PRNG — zero capabilities (`needs {}`), 100% reproducible from a single seed.
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z: u64 = r.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31)
+}
+
+pub fn Rng.pick(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    r.next_u64() % bound
+}
+
+/// Fault injection parameters for the TigerBlood VOPR deterministic simulator.
+@derive(Copy, Eq, Show)
+pub struct VoprConfig {
+    pub seed: u64
+    pub operations: u64
+    pub accounts: u64 = 12
+    /// Probability denominator (`1 in crash_every`) for simulated sudden power-loss crash + WAL replay.
+    pub crash_every: u64 = 120
+    /// Probability denominator (`1 in drop_packet_every`) for simulated network packet drop.
+    pub drop_packet_every: u64 = 15
+    /// Probability denominator (`1 in dup_packet_every`) for simulated duplicate packet replay.
+    pub dup_packet_every: u64 = 10
+    /// Probability denominator (`1 in bitflip_probe_every`) for injected mid-stream corruption check.
+    pub bitflip_probe_every: u64 = 250
+}
+
+/// Deterministic summary emitted by a VOPR simulation run (identical bit-for-bit for identical seeds,
+/// including `trace_hash` over every committed op and crash recovery state).
+@derive(Copy, Eq, Show)
+pub struct VoprReport {
+    pub seed: u64
+    pub operations: u64
+    pub transfers_committed: u64
+    pub transfers_rejected: u64
+    pub packets_dropped: u64
+    pub duplicates_replayed: u64
+    pub crashes_recovered: u64
+    pub torn_tails_healed: u64
+    pub bitflips_caught: u64
+    pub conservation_checks: u64
+    pub final_debits_posted: blood_ledger.WideSum
+    pub final_credits_posted: blood_ledger.WideSum
+    pub final_wal_bytes: u64
+    pub trace_hash: u64
+}
+
+priv fn mix_trace(h: u64, val: u64) -> u64 {
+    let x: u64 = h ^ val.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    x.wrapping_mul(0xBF58_476D_1CE4_E5B9u64) ^ (x >> 27)
+}
+
+/// Runs the TigerBlood VOPR deterministic fault simulator completely in pure memory (`needs {}`)
+/// while driving the **REAL `WalStore`** and **`handle_wire_request`** over an internal `std.sys.MemFs`!
+///
+/// Injects and proves:
+/// - Real `WalStore.open` / `create_accounts` / `post_transfers` / `expire_pending` / `close`
+/// - Network packet drops & duplicate replays (proving zero WAL bloat & strict idempotency)
+/// - Linked atomic chains, two-phase pending holds, partial captures, voids, and timeouts
+/// - Sudden power-loss crashes with real partial torn WAL v2 tail writes + zero-filled tails
+/// - Mid-stream bit-flip corruption probes tested under ACTUAL recovery mode (`scan_wal(..., true)`)
+/// - Full per-account snapshot equivalence (`snapshot_accounts()`, `transfer_count()`,
+///   `last_timestamp()`, `wal_bytes()`, and `verify_invariants()`) after EVERY crash!
+pub fn run_vopr(config: VoprConfig) -> VoprReport fails { Error } {
+    if config.accounts < 2 {
+        fail Error.InvalidArgs("VOPR requires at least 2 accounts")
+    }
+    provide { std.sys.MemFs } {
+        run_vopr_inner(config)?
+    }
+}
+
+priv fn run_vopr_inner(config: VoprConfig) -> VoprReport needs { std.sys.Fs } fails { Error } {
+    let wal_path: str = "/vopr.wal"
+    let rng: Rng = Rng.new(config.seed)
+    let store: WalStore = WalStore.open(wal_path, std.os.SyncMode.Stable)?
+
+    // Bootstrap accounts through the real wire handler (server assigns timestamps 1..=N).
+    let init_accts: Vec<blood_ledger.Account> = Vec.with_capacity(config.accounts)
+    init_accts.push(blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1),
+        840u32,
+        100u16,
+        blood_ledger.AccountFlags.none(),
+        0,
+    ))
+    for a in 2..=config.accounts {
+        init_accts.push(blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(a),
+            840u32,
+            200u16,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            0,
+        ))
+    }
+    let init_payload: Vec<u8> = encode_accounts_payload(init_accts) catch {
+        e => { store.close_quiet(); fail e }
+    }
+    let init_reply: WireFrame = handle_wire_request(
+        mut store,
+        WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: init_payload },
+    ) catch {
+        e => { store.close_quiet(); fail e }
+    }
+    let init_errs: Vec<WireBatchError> = decode_batch_errors(init_reply.payload) catch {
+        e => { store.close_quiet(); fail e }
+    }
+    if !init_errs.is_empty() {
+        store.close_quiet()
+        fail Error.VoprViolation("initial account bootstrap failed")
+    }
+
+    let next_id: u64 = 100
+    let transfers_committed: u64 = 0
+    let transfers_rejected: u64 = 0
+    let packets_dropped: u64 = 0
+    let duplicates_replayed: u64 = 0
+    let crashes_recovered: u64 = 0
+    let torn_tails_healed: u64 = 0
+    let bitflips_caught: u64 = 0
+    let conservation_checks: u64 = 0
+    let trace_hash: u64 = config.seed
+
+    let recent_txs: Vec<blood_ledger.Transfer> = []
+    let active_holds: Vec<blood_ledger.U128> = []
+    let staged_torn: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for step in 0..config.operations {
+        // 1. Simulated network packet drop.
+        if config.drop_packet_every > 0 && rng.pick(config.drop_packet_every) == 0 {
+            packets_dropped += 1
+            trace_hash = mix_trace(trace_hash, 1001 + step)
+            continue
+        }
+
+        // 2. Simulated duplicate network packet replay (must be 100% idempotent AND write 0 WAL bytes!).
+        if config.dup_packet_every > 0 && !recent_txs.is_empty() && rng.pick(config.dup_packet_every) == 0 {
+            let pick_i: u64 = rng.pick(recent_txs.len())
+            let dup: blood_ledger.Transfer = recent_txs[pick_i]
+            let before_count: u64 = store.transfer_count() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let before_wal: u64 = store.wal_bytes()
+            let dup_payload: Vec<u8> = encode_transfers_payload([dup]) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rep: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload: dup_payload },
+            ) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let derrs: Vec<WireBatchError> = decode_batch_errors(rep.payload) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let after_count: u64 = store.transfer_count() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if !derrs.is_empty() || after_count != before_count || store.wal_bytes() != before_wal {
+                store.close_quiet()
+                fail Error.VoprViolation("duplicate replay mutated state or bloated WAL")
+            }
+            duplicates_replayed += 1
+            trace_hash = mix_trace(trace_hash, 2002 + dup.id.lo)
+            continue
+        }
+
+        // 3. Generate a deterministic financial operation (standard, pending, post/void, linked 2-leg, or expire).
+        next_id += 1
+        let op_kind: u64 = rng.pick(6)
+        if op_kind == 0 || op_kind == 1 {
+            let from_id: u64 = if rng.pick(3) == 0 { 1 } else { rng.pick(config.accounts) + 1 }
+            let to_id: u64 = rng.pick(config.accounts) + 1
+            let amt: u64 = rng.pick(25_000) + 1
+            let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(next_id),
+                blood_ledger.U128.from_u64(from_id),
+                blood_ledger.U128.from_u64(to_id),
+                blood_ledger.U128.from_u64(amt),
+                840u32,
+                1u16,
+                0,
+            )
+            let payload: Vec<u8> = encode_transfers_payload([tx]) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rep: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload },
+            ) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let errs: Vec<WireBatchError> = decode_batch_errors(rep.payload) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if errs.is_empty() {
+                if recent_txs.len() < 64 { recent_txs.push(tx) }
+                transfers_committed += 1
+                trace_hash = mix_trace(trace_hash, next_id ^ store.last_crc().to_u64())
+            } else {
+                // Stage an uncommitted v2 frame template to inject a realistic torn crash tail later.
+                staged_torn.clear()
+                let dummy_ts: u64 = store.last_timestamp() catch {
+                    e => { store.close_quiet(); fail e }
+                }
+                let dummy: blood_ledger.Transfer = blood_ledger.Transfer { timestamp: dummy_ts + 1, ..tx }
+                let _ = blood_ledger.encode_transfer_batch_frame(
+                    [dummy], store.last_seq() + 1, store.last_crc(), mut staged_torn,
+                ) catch {
+                    e => { store.close_quiet(); fail Error.Ledger(e) }
+                }
+                transfers_rejected += 1
+            }
+        } else if op_kind == 2 {
+            let from_id: u64 = rng.pick(config.accounts) + 1
+            let to_id: u64 = rng.pick(config.accounts) + 1
+            let amt: u64 = rng.pick(5_000) + 1
+            let hold: blood_ledger.Transfer = blood_ledger.Transfer {
+                id: blood_ledger.U128.from_u64(next_id),
+                debit_account_id: blood_ledger.U128.from_u64(from_id),
+                credit_account_id: blood_ledger.U128.from_u64(to_id),
+                amount: blood_ledger.U128.from_u64(amt),
+                pending_id: blood_ledger.U128_ZERO,
+                ledger: 840u32,
+                code: 1u16,
+                flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+                timeout: 40,
+                timestamp: 0,
+            }
+            let payload: Vec<u8> = encode_transfers_payload([hold]) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rep: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload },
+            ) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let errs: Vec<WireBatchError> = decode_batch_errors(rep.payload) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if errs.is_empty() {
+                active_holds.push(hold.id)
+                transfers_committed += 1
+                trace_hash = mix_trace(trace_hash, next_id ^ store.last_crc().to_u64())
+            } else {
+                transfers_rejected += 1
+            }
+        } else if op_kind == 3 && !active_holds.is_empty() {
+            let idx: u64 = rng.pick(active_holds.len())
+            let pid: blood_ledger.U128 = active_holds[idx]
+            let do_void: bool = rng.pick(2) == 0
+            let cap_amt: u64 = rng.pick(3_000) + 1
+            let resolve_tx: blood_ledger.Transfer = blood_ledger.Transfer {
+                id: blood_ledger.U128.from_u64(next_id),
+                debit_account_id: blood_ledger.U128_ZERO,
+                credit_account_id: blood_ledger.U128_ZERO,
+                amount: if do_void { blood_ledger.U128_ZERO } else { blood_ledger.U128.from_u64(cap_amt) },
+                pending_id: pid,
+                ledger: 0u32,
+                code: 0u16,
+                flags: blood_ledger.TransferFlags.from_bits(
+                    if do_void { blood_ledger.TRANSFER_FLAG_VOID_PENDING } else { blood_ledger.TRANSFER_FLAG_POST_PENDING }
+                ),
+                timeout: 0,
+                timestamp: 0,
+            }
+            let payload: Vec<u8> = encode_transfers_payload([resolve_tx]) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rep: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload },
+            ) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let errs: Vec<WireBatchError> = decode_batch_errors(rep.payload) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if errs.is_empty() {
+                // Remove resolved hold from active pool so we don't spin on dead IDs.
+                let last_i: u64 = active_holds.len() - 1
+                active_holds[idx] = active_holds[last_i]
+                let _ = active_holds.pop() catch {
+                    _ => { store.close_quiet(); fail Error.VoprViolation("active_holds pop underflow") }
+                }
+                transfers_committed += 1
+                trace_hash = mix_trace(trace_hash, next_id ^ store.last_crc().to_u64())
+            } else {
+                transfers_rejected += 1
+            }
+        } else if op_kind == 4 {
+            // Periodic deterministic pending-hold expiration.
+            let now_ts: u64 = (store.last_timestamp() catch {
+                e => { store.close_quiet(); fail e }
+            }) + 1
+            let _ = store.expire_pending(now_ts) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            trace_hash = mix_trace(trace_hash, 4004 + now_ts)
+        } else {
+            // Linked 2-leg atomic batch persisted inside ONE atomic WAL v2 frame.
+            let a: u64 = rng.pick(config.accounts) + 1
+            let b: u64 = rng.pick(config.accounts) + 1
+            let c: u64 = rng.pick(config.accounts) + 1
+            let leg1: blood_ledger.Transfer = blood_ledger.Transfer {
+                flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_LINKED),
+                ..blood_ledger.Transfer.new(
+                    blood_ledger.U128.from_u64(next_id),
+                    blood_ledger.U128.from_u64(a),
+                    blood_ledger.U128.from_u64(b),
+                    blood_ledger.U128.from_u64(rng.pick(4_000) + 1),
+                    840u32,
+                    1u16,
+                    0,
+                )
+            }
+            next_id += 1
+            let leg2: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(next_id),
+                blood_ledger.U128.from_u64(b),
+                blood_ledger.U128.from_u64(c),
+                blood_ledger.U128.from_u64(rng.pick(4_000) + 1),
+                840u32,
+                1u16,
+                0,
+            )
+            let payload: Vec<u8> = encode_transfers_payload([leg1, leg2]) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rep: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload },
+            ) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let errs: Vec<WireBatchError> = decode_batch_errors(rep.payload) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if errs.is_empty() {
+                transfers_committed += 2
+                trace_hash = mix_trace(trace_hash, next_id)
+            } else {
+                transfers_rejected += 2
+            }
+        }
+
+        // 4. Mid-stream bit-flip corruption probe tested under ACTUAL recovery mode (`allow_torn_tail = true`)!
+        if config.bitflip_probe_every > 0 && store.wal_bytes() > 48 && step > 0 && (step % config.bitflip_probe_every) == 0 {
+            let wal_img: Vec<u8> = std.sys.Fs.read(wal_path) catch {
+                e => { store.close_quiet(); fail Error.Io("$e") }
+            }
+            let flip_at: u64 = rng.pick(wal_img.len() - 4)
+            wal_img[flip_at] = wal_img[flip_at] ^ 0x5Au8
+            let probe: Result<blood_ledger.ReplayScan, blood_ledger.Error> = try blood_ledger.scan_wal(wal_img, true)
+            if probe.is_ok() {
+                store.close_quiet()
+                fail Error.VoprViolation("recovery mode scan_wal(_, true) failed to reject bit-flip at offset $flip_at")
+            }
+            bitflips_caught += 1
+        }
+
+        // 5. Sudden power-loss crash + real WAL reopen + EXACT full per-account snapshot proof!
+        if config.crash_every > 0 && rng.pick(config.crash_every) == 0 {
+            let live_accts: Vec<blood_ledger.Account> = store.snapshot_accounts() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let live_tx_count: u64 = store.transfer_count() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let live_ts: u64 = store.last_timestamp() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let live_sum: Vec<blood_ledger.LedgerConservation> = store.verify_invariants() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let durable_len: u64 = store.wal_bytes()
+            store.close_quiet()
+
+            // Inject a real partial torn tail write (or all-zero tail) onto the MemFs WAL file!
+            let injected_torn: bool = false
+            if staged_torn.len() > 1 {
+                let partial: u64 = rng.pick(staged_torn.len() - 1) + 1
+                let fd: std.os.Fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.ReadWrite) catch {
+                    e => fail Error.Io("$e")
+                }
+                let _ = std.sys.Fs.write_at(fd, durable_len, staged_torn.view_range(0, partial)) catch {
+                    e => { std.sys.Fs.close_quiet(move fd); fail Error.Io("$e") }
+                }
+                std.sys.Fs.close_quiet(move fd)
+                staged_torn.clear()
+                injected_torn = true
+            }
+
+            // Reopen the REAL WalStore from disk!
+            store = WalStore.open(wal_path, std.os.SyncMode.Stable)?
+            if injected_torn && store.recovery().truncated_torn_tail {
+                torn_tails_healed += 1
+            }
+            if store.wal_bytes() != durable_len {
+                store.close_quiet()
+                fail Error.VoprViolation("recovered WAL length diverged from durable length")
+            }
+            let rec_accts: Vec<blood_ledger.Account> = store.snapshot_accounts() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rec_tx_count: u64 = store.transfer_count() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rec_ts: u64 = store.last_timestamp() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            let rec_sum: Vec<blood_ledger.LedgerConservation> = store.verify_invariants() catch {
+                e => { store.close_quiet(); fail e }
+            }
+            if rec_accts != live_accts || rec_tx_count != live_tx_count || rec_ts != live_ts || rec_sum != live_sum {
+                store.close_quiet()
+                fail Error.VoprViolation("replayed WalStore diverged from live durable state after crash")
+            }
+            crashes_recovered += 1
+            conservation_checks += 1
+            trace_hash = mix_trace(trace_hash, durable_len ^ live_ts ^ store.last_crc().to_u64())
+        }
+    }
+
+    let final_sum: Vec<blood_ledger.LedgerConservation> = store.verify_invariants() catch {
+        e => { store.close_quiet(); fail e }
+    }
+    let final_wal_bytes: u64 = store.wal_bytes()
+    store.close()?
+    conservation_checks += 1
+
+    let debits: blood_ledger.WideSum = if !final_sum.is_empty() { final_sum[0].total_debits_posted } else { blood_ledger.WIDE_ZERO }
+    let credits: blood_ledger.WideSum = if !final_sum.is_empty() { final_sum[0].total_credits_posted } else { blood_ledger.WIDE_ZERO }
+    if debits != credits {
+        fail Error.VoprViolation("final double-entry conservation failed")
+    }
+
+    VoprReport {
+        seed: config.seed,
+        operations: config.operations,
+        transfers_committed,
+        transfers_rejected,
+        packets_dropped,
+        duplicates_replayed,
+        crashes_recovered,
+        torn_tails_healed,
+        bitflips_caught,
+        conservation_checks,
+        final_debits_posted: debits,
+        final_credits_posted: credits,
+        final_wal_bytes,
+        trace_hash,
+    }
+}

@@ -1,0 +1,166 @@
+namespace tigerblood
+
+// =============================================================================
+// 1. Exhaustive Wire Protocol Codec, Framing, Batch Limits & Fuzzing Tests
+// =============================================================================
+
+test "validate_wire_header, encode_wire_frame, and decode_wire_frame enforce every header, length, and CRC guard" {
+    // Valid roundtrip (STATUS_OK and STATUS_ERR) + multi-byte wire_load_u64_le check
+    let u64_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    u64_buf.push_u64_le(0x0102_0304_0506_0708u64)
+    assert wire_load_u64_le(u64_buf, 0) == 0x0102_0304_0506_0708u64
+
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_PING, STATUS_OK, b"PONG", mut ok_buf)?
+    let ok_dec: WireFrame = decode_wire_frame(ok_buf)?
+    assert ok_dec.op == OP_PING && ok_dec.status == STATUS_OK && ok_dec.payload == b"PONG"
+
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_PING, STATUS_ERR, b"ERR", mut err_buf)?
+    let err_dec: WireFrame = decode_wire_frame(err_buf)?
+    assert err_dec.status == STATUS_ERR && err_dec.payload == b"ERR"
+
+    // Header truncation (< 12B) and frame truncation (< 16B, < total_len)
+    assert (try validate_wire_header(ok_buf.view_range(0, WIRE_HEADER_LEN - 1))) == .Err(Error.WireTruncated)
+    assert (try decode_wire_frame(ok_buf.view_range(0, 15))) == .Err(Error.WireTruncated)
+    assert (try decode_wire_frame(ok_buf.view_range(0, ok_buf.len() - 1))) == .Err(Error.WireTruncated)
+
+    // Trailing byte -> WireCorrupt
+    let trailing: std.bytes.Bytes = std.bytes.Bytes.new()
+    trailing.push_bytes(ok_buf)
+    trailing.push_byte(0u8)
+    assert (try decode_wire_frame(trailing)) == .Err(Error.WireCorrupt)
+
+    // Corrupt EACH magic byte (0..3) and version byte (4) individually -> WireCorrupt
+    for pos in 0..5 {
+        let bad_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_hdr.push_bytes(ok_buf.view_range(0, WIRE_HEADER_LEN))
+        let b: [u8] = bad_hdr.slice_mut(pos, pos + 1)
+        b[0] = b[0] ^ 0xFFu8
+        assert (try validate_wire_header(bad_hdr)) == .Err(Error.WireCorrupt)
+    }
+
+    // Invalid status (2u8) and non-zero reserved byte (byte 7) -> WireCorrupt
+    let bad_st: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_st.push_bytes(ok_buf.view_range(0, WIRE_HEADER_LEN))
+    let st_s: [u8] = bad_st.slice_mut(6, 7)
+    st_s[0] = 2u8
+    assert (try validate_wire_header(bad_st)) == .Err(Error.WireCorrupt)
+    let bad_res: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_res.push_bytes(ok_buf.view_range(0, WIRE_HEADER_LEN))
+    let res_s: [u8] = bad_res.slice_mut(7, 8)
+    res_s[0] = 1u8
+    assert (try validate_wire_header(bad_res)) == .Err(Error.WireCorrupt)
+
+    // Exact WIRE_MAX_PAYLOAD accepted by validate_wire_header; WIRE_MAX_PAYLOAD + 1 fails WirePayloadTooLarge!
+    let max_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    max_hdr.push_bytes(WIRE_MAGIC)
+    max_hdr.push_byte(WIRE_VERSION)
+    max_hdr.push_byte(OP_PING)
+    max_hdr.push_byte(STATUS_OK)
+    max_hdr.push_byte(0u8)
+    max_hdr.push_u32_le(WIRE_MAX_PAYLOAD.to_u32())
+    assert validate_wire_header(max_hdr)? == WIRE_MAX_PAYLOAD
+    let over_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_hdr.push_bytes(max_hdr.view_range(0, 8))
+    over_hdr.push_u32_le((WIRE_MAX_PAYLOAD + 1).to_u32())
+    assert (try validate_wire_header(over_hdr)) == .Err(Error.WirePayloadTooLarge)
+
+    // encode_wire_frame rejects invalid status and payload > WIRE_MAX_PAYLOAD (exact WIRE_MAX_PAYLOAD succeeds!)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert (try encode_wire_frame(OP_PING, 2u8, [], mut tmp)) == .Err(Error.WireCorrupt)
+    let max_pay: Vec<u8> = Vec.filled(WIRE_MAX_PAYLOAD, 0u8)
+    let max_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_PING, STATUS_OK, max_pay, mut max_out)?
+    max_pay.push(0u8)
+    assert (try encode_wire_frame(OP_PING, STATUS_OK, max_pay, mut tmp)) == .Err(Error.WirePayloadTooLarge)
+
+    // Flipped CRC byte -> WireChecksumMismatch
+    let bad_crc: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_crc.push_bytes(ok_buf)
+    let crc_s: [u8] = bad_crc.slice_mut(ok_buf.len() - 1, ok_buf.len())
+    crc_s[0] = crc_s[0] ^ 0x01u8
+    assert (try decode_wire_frame(bad_crc)) == .Err(Error.WireChecksumMismatch)
+}
+
+test "accounts, transfers, account reply, and batch error wire codecs enforce exact boundaries and limits" {
+    // Empty batches (4B payload) roundtrip cleanly; < 4B -> WireTruncated; wrong length -> WireCorrupt
+    let empty_a: Vec<blood_ledger.Account> = []
+    let enc_ea: Vec<u8> = encode_accounts_payload(empty_a)?
+    assert enc_ea.len() == 4 && decode_accounts_payload(enc_ea)?.is_empty()
+    assert (try decode_accounts_payload(b"\x00\x00\x00")) == .Err(Error.WireTruncated)
+    assert (try decode_accounts_payload(b"\x01\x00\x00\x00")) == .Err(Error.WireCorrupt)
+
+    let empty_t: Vec<blood_ledger.Transfer> = []
+    let enc_et: Vec<u8> = encode_transfers_payload(empty_t)?
+    assert enc_et.len() == 4 && decode_transfers_payload(enc_et)?.is_empty()
+    assert (try decode_transfers_payload(b"\x00\x00\x00")) == .Err(Error.WireTruncated)
+    assert (try decode_transfers_payload(b"\x01\x00\x00\x00")) == .Err(Error.WireCorrupt)
+
+    // Exact WAL_MAX_BATCH_ITEMS (4096) succeeds; 4097 fails BatchTooLarge on BOTH encode & decode!
+    let a0: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 1u32, 1u16, blood_ledger.AccountFlags.none(), 0)
+    let big_a: Vec<blood_ledger.Account> = Vec.filled(blood_ledger.WAL_MAX_BATCH_ITEMS, a0)
+    let enc_ba: Vec<u8> = encode_accounts_payload(big_a)?
+    assert decode_accounts_payload(enc_ba)?.len() == blood_ledger.WAL_MAX_BATCH_ITEMS
+    big_a.push(a0)
+    assert (try encode_accounts_payload(big_a)) == .Err(Error.BatchTooLarge)
+    let forged_cnt: std.bytes.Bytes = std.bytes.Bytes.new()
+    forged_cnt.push_u32_le((blood_ledger.WAL_MAX_BATCH_ITEMS + 1).to_u32())
+    assert (try decode_accounts_payload(forged_cnt)) == .Err(Error.BatchTooLarge)
+    assert (try decode_transfers_payload(forged_cnt)) == .Err(Error.BatchTooLarge)
+    assert (try decode_batch_errors(forged_cnt)) == .Err(Error.WireCorrupt)
+
+    let t0: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128_ONE, 1u32, 1u16, 0,
+    )
+    let big_t: Vec<blood_ledger.Transfer> = Vec.filled(blood_ledger.WAL_MAX_BATCH_ITEMS, t0)
+    let enc_bt: Vec<u8> = encode_transfers_payload(big_t)?
+    assert decode_transfers_payload(enc_bt)?.len() == blood_ledger.WAL_MAX_BATCH_ITEMS
+    big_t.push(t0)
+    assert (try encode_transfers_payload(big_t)) == .Err(Error.BatchTooLarge)
+
+    // Account reply: None (exact 1B), Some (exact 97B), wrong tag on 97B -> WireCorrupt, wrong len -> WireCorrupt
+    let none_rep: Vec<u8> = encode_account_reply(.None)
+    assert none_rep.len() == 1 && decode_account_reply(none_rep)?.is_none()
+    let some_rep: Vec<u8> = encode_account_reply(.Some(a0))
+    assert some_rep.len() == 97
+    let dec_a0: blood_ledger.Account = decode_account_reply(some_rep)? ?? fail Error.WireCorrupt
+    assert dec_a0.id == a0.id
+    let bad_tag_97: Vec<u8> = some_rep.clone()
+    bad_tag_97[0] = 2u8
+    assert (try decode_account_reply(bad_tag_97)) == .Err(Error.WireCorrupt)
+    assert (try decode_account_reply([])) == .Err(Error.WireTruncated)
+    assert (try decode_account_reply(b"\x00\x00")) == .Err(Error.WireCorrupt)
+    assert (try decode_account_reply(b"\x02")) == .Err(Error.WireCorrupt)
+    assert (try decode_account_reply(b"\x01\x00\x00")) == .Err(Error.WireCorrupt)
+
+    // Batch errors: empty, exact WAL_MAX_BATCH_ITEMS, > WAL_MAX_BATCH_ITEMS full buffer -> WireCorrupt, < 4B -> WireTruncated
+    let empty_errs: Vec<blood_ledger.BatchError> = []
+    assert decode_batch_errors(encode_batch_errors(empty_errs))?.is_empty()
+    assert (try decode_batch_errors(b"\x00\x00\x00")) == .Err(Error.WireTruncated)
+    assert (try decode_batch_errors(b"\x01\x00\x00\x00\x00")) == .Err(Error.WireCorrupt)
+    let max_errs: Vec<blood_ledger.BatchError> = Vec.filled(
+        blood_ledger.WAL_MAX_BATCH_ITEMS,
+        blood_ledger.BatchError { index: 0, error: blood_ledger.Error.ZeroId },
+    )
+    assert decode_batch_errors(encode_batch_errors(max_errs))?.len() == blood_ledger.WAL_MAX_BATCH_ITEMS
+    let over_errs: Vec<blood_ledger.BatchError> = Vec.filled(
+        blood_ledger.WAL_MAX_BATCH_ITEMS + 1,
+        blood_ledger.BatchError { index: 0, error: blood_ledger.Error.ZeroId },
+    )
+    assert (try decode_batch_errors(encode_batch_errors(over_errs))) == .Err(Error.WireCorrupt)
+}
+
+test "seeded fuzz: all wire decoders never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(128)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { buf.push_byte(t.pick(256).to_u8()) }
+    let _ = try validate_wire_header(buf)
+    let _ = try decode_wire_frame(buf)
+    let _ = try decode_accounts_payload(buf)
+    let _ = try decode_transfers_payload(buf)
+    let _ = try decode_account_reply(buf)
+    let _ = try decode_batch_errors(buf)
+    assert seed < std.u64.MAX
+}
