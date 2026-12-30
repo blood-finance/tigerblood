@@ -1,0 +1,1936 @@
+namespace tigerblood
+
+// =============================================================================
+// v0.3.0 Audit Hardening Regression Tests (C1-C5, H1-H5, M1-M4, L1-L3)
+// =============================================================================
+
+priv fn test_nb_send_peer_frame(
+    fd: std.os.Fd,
+    penv: PeerEnvelope,
+    auth_key: Option<[u8; 32]>,
+) needs { std.sys.Net } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    encode_peer_envelope(penv, auth_key, mut out)?
+    let off: u64 = 0
+    while off < out.len() {
+        match try std.sys.Net.send_from(fd, out, off) {
+            .Ok(n) => { off += n }
+            .Err(ioe) => {
+                if ioe.kind != std.sys.IoKind.WouldBlock {
+                    fail Error.Io("$ioe")
+                }
+            }
+        }
+    }
+}
+
+/// C1 Regression: 3-node live failover where NO client ever connected to node 1 before primary 0 crashes.
+/// Before C1 fix, node 0's first client and node 1's first client both had token == 1_000_000 and collided
+/// in VSR `client_ops` (`DuplicateClientConflict`)! With decoupled `vsr_client_id`, node 1's first post-failover
+/// client commits cleanly.
+test "C1: 3-node live failover with ZERO prior client traffic to node 1 commits cleanly" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_c1_zero_prior_traffic_failover_test()?
+    }
+}
+
+priv fn run_c1_zero_prior_traffic_failover_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    // Unit boundary assertions on make_vsr_client_id
+    let cid0: u64 = make_vsr_client_id(0, 0, 1)
+    let cid1: u64 = make_vsr_client_id(1, 1, 1)
+    let cid_zero_seq: u64 = make_vsr_client_id(0, 0, 0)
+    assert cid0 != 0 && cid1 != 0 && cid_zero_seq != 0
+    assert cid0 != cid1
+    assert make_vsr_client_id(0, 0, 1) != make_vsr_client_id(0, 1, 1)
+
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal0: str = "${tmp.path()}/c1_n0.wal"
+    let wal1: str = "${tmp.path()}/c1_n1.wal"
+    let wal2: str = "${tmp.path()}/c1_n2.wal"
+    let key: [u8; 32] = parse_auth_key_hex("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")?
+
+    let n0: LiveClusterNode = LiveClusterNode.open(wal0, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, auth_key: .Some(key), heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    })?
+    let n1: LiveClusterNode = LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, auth_key: .Some(key), heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    }) catch { e => { n0.close_quiet(); fail e } }
+    let n2: LiveClusterNode = LiveClusterNode.open(wal2, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 2, replica_count: 3, auth_key: .Some(key), heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    }) catch { e => { n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    let addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(n0.peer_port()),
+        std.sys.SocketAddr.localhost(n1.peer_port()),
+        std.sys.SocketAddr.localhost(n2.peer_port()),
+    ]
+    cnode_set_peer_addrs(mut n0, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n1, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n2, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    // Connect ONLY to Primary node 0 (NEVER connect to node 1 before failover!).
+    let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch {
+        e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c0, true) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess0: AuthSession = AuthSession.new()
+
+    let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+    let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+    let pay_a: Vec<u8> = encode_accounts_payload([a1, a2]) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c0, mut sess0, .Some(key), OP_CREATE_ACCOUNTS, pay_a) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let r1: WireFrame = step_three_nodes_until_reply(mut n0, mut n1, mut n2, c0, mut rx0, .Some(key), 500) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert r1.status == STATUS_OK
+
+    for _ in 0..100 {
+        n0.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        if n1.applied_op() == 1 && n2.applied_op() == 1 { break }
+    }
+    assert n1.applied_op() == 1 && n2.applied_op() == 1
+
+    // Crash Primary 0 immediately — ZERO clients ever touched node 1!
+    std.sys.Net.close_quiet(move c0)
+    n0.close_quiet()
+
+    let deadline: u64 = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        n1.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        n2.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        if n1.view() == 1 && n1.is_primary() && n2.view() == 1 && n2.status() == blood_vsr.ReplicaStatus.Normal {
+            break
+        }
+    }
+    assert n1.view() == 1 && n1.is_primary()
+
+    // First-ever client connection to node 1 -> MUST commit cleanly without DuplicateClientConflict!
+    let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.client_port()), .None) catch {
+        e => { n2.close_quiet(); n1.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c1, true) catch {
+        e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess1: AuthSession = AuthSession.new()
+    let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(100), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(4_200), 840u32, 1u16, 0,
+    )
+    let pay_t: Vec<u8> = encode_transfers_payload([tx]) catch {
+        e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    nb_send_client_req(c1, mut sess1, .Some(key), OP_POST_TRANSFERS, pay_t) catch {
+        e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    let r2: WireFrame = step_two_nodes_until_reply(mut n1, mut n2, c1, mut rx1, .Some(key), 500) catch {
+        e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    assert r2.op == OP_POST_TRANSFERS && r2.status == STATUS_OK
+    let errs: Vec<WireBatchError> = decode_batch_errors(r2.payload) catch {
+        e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    assert errs.is_empty()
+
+    for _ in 0..100 {
+        n1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e } }
+        n2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c1); n2.close_quiet(); n1.close_quiet(); fail e } }
+        if n1.applied_op() == 2 && n2.applied_op() == 2 { break }
+    }
+    assert n1.applied_op() == 2 && n2.applied_op() == 2
+
+    std.sys.Net.close_quiet(move c1)
+    n1.close_quiet()
+    n2.close_quiet()
+}
+
+/// C2 Regression: Primary-assigned deterministic timestamps produce byte-for-byte identical WAL files
+/// across replicas, AND durable `.vsr` sidecar checkpoints restore exact view/log/commit/applied state
+/// on `LiveClusterNode.open` (failing cleanly on missing/corrupt/mismatched `.vsr`).
+test "C2: byte-for-byte WAL parity, durable .vsr checkpoint restart, and inconsistency fail-closed" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_c2_wal_and_vsr_persistence_test()?
+    }
+}
+
+priv fn run_c2_wal_and_vsr_persistence_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    // 1. Unit-test VsrCheckpoint codec + restore_replica_from_checkpoint across all replica roles & views!
+    let vsr_cfg: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(3) catch { e => fail Error.Vsr(e) }
+    let e1: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 10, request_num: 1, payload_hash: 0xAAu64 }
+    let e2: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 2, view: 1, client_id: 20, request_num: 1, payload_hash: 0xBBu64 }
+    let ckpt_v0_p: VsrCheckpoint = VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: 1, commit_num: 1, applied_op: 1, next_client_seq: 2, next_propose_ts: 5,
+        wal_seq: 1, wal_crc: 0x1234u32, log: [e1],
+        payloads: [AttachedPayload { client_id: 10, request_num: 1, payload: b"p1" }],
+    }
+    let raw_c: Vec<u8> = encode_vsr_checkpoint(ckpt_v0_p)?
+    let dec_c: VsrCheckpoint = decode_vsr_checkpoint(raw_c)?
+    assert dec_c == ckpt_v0_p
+    let r_v0_p: blood_vsr.Replica = restore_replica_from_checkpoint(vsr_cfg, dec_c)?
+    assert r_v0_p.view() == 0 && r_v0_p.op_num() == 1 && r_v0_p.commit_num() == 1 && r_v0_p.is_primary()
+
+    // View 0 backup
+    let r_v0_b: blood_vsr.Replica = restore_replica_from_checkpoint(vsr_cfg, VsrCheckpoint { replica_id: 1, ..ckpt_v0_p })?
+    assert r_v0_b.view() == 0 && r_v0_b.op_num() == 1 && r_v0_b.commit_num() == 1 && !r_v0_b.is_primary()
+
+    // View 1 primary with prefix (view 0) + current-view (view 1) entries, plus ViewChange (view 2 > normal_view 1)!
+    let ckpt_v1_p: VsrCheckpoint = VsrCheckpoint {
+        replica_count: 3, replica_id: 1, view: 2, normal_view: 1, status_tag: 1u8,
+        op_num: 2, commit_num: 2, applied_op: 2, next_client_seq: 3, next_propose_ts: 10,
+        wal_seq: 2, wal_crc: 0x5678u32, log: [e1, e2], payloads: [],
+    }
+    let r_v1_p: blood_vsr.Replica = restore_replica_from_checkpoint(vsr_cfg, ckpt_v1_p)?
+    assert r_v1_p.view() == 2 && r_v1_p.normal_view() == 1 && r_v1_p.status() == blood_vsr.ReplicaStatus.ViewChange
+        && r_v1_p.op_num() == 2 && r_v1_p.commit_num() == 2
+
+    // View 1 backup
+    let ckpt_v1_b: VsrCheckpoint = VsrCheckpoint { replica_id: 2, view: 1, normal_view: 1, status_tag: 0u8, ..ckpt_v1_p }
+    let r_v1_b: blood_vsr.Replica = restore_replica_from_checkpoint(vsr_cfg, ckpt_v1_b)?
+    assert r_v1_b.view() == 1 && r_v1_b.normal_view() == 1 && r_v1_b.op_num() == 2 && r_v1_b.commit_num() == 2
+
+    // Corrupt CRC & bad magic rejected
+    let bad_ckpt: Vec<u8> = raw_c.clone()
+    bad_ckpt[bad_ckpt.len() - 1] = bad_ckpt[bad_ckpt.len() - 1] ^ 0xFFu8
+    assert (try decode_vsr_checkpoint(bad_ckpt)) == .Err(Error.WireChecksumMismatch)
+    let bad_magic: Vec<u8> = raw_c.clone()
+    bad_magic[0] = 0x00u8
+    assert (try decode_vsr_checkpoint(bad_magic)) == .Err(Error.WireCorrupt)
+
+    // 2. Live 3-node cluster -> commit accounts + hold + expire -> failover -> restart nodes 1 & 2 from WAL + .vsr!
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal0: str = "${tmp.path()}/c2_n0.wal"
+    let wal1: str = "${tmp.path()}/c2_n1.wal"
+    let wal2: str = "${tmp.path()}/c2_n2.wal"
+
+    let n0: LiveClusterNode = LiveClusterNode.open(wal0, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    })?
+    let n1: LiveClusterNode = LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    }) catch { e => { n0.close_quiet(); fail e } }
+    let n2: LiveClusterNode = LiveClusterNode.open(wal2, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 2, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 180, reconnect_backoff_ms: 10,
+    }) catch { e => { n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    let addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(n0.peer_port()),
+        std.sys.SocketAddr.localhost(n1.peer_port()),
+        std.sys.SocketAddr.localhost(n2.peer_port()),
+    ]
+    cnode_set_peer_addrs(mut n0, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n1, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n2, addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch {
+        e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c0, true) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess0: AuthSession = AuthSession.new()
+
+    // Op 1: CreateAccounts([1, 2])
+    let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+    let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+    let pa: Vec<u8> = encode_accounts_payload([a1, a2]) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c0, mut sess0, .None, OP_CREATE_ACCOUNTS, pa) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let _ = step_three_nodes_until_reply(mut n0, mut n1, mut n2, c0, mut rx0, .None, 500) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+
+    // Op 2: Pending hold with timeout=1
+    let hold: blood_ledger.Transfer = blood_ledger.Transfer {
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+        timeout: 1,
+        ..blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(55), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+            blood_ledger.U128.from_u64(700), 840u32, 1u16, 0,
+        )
+    }
+    let ph: Vec<u8> = encode_transfers_payload([hold]) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c0, mut sess0, .None, OP_POST_TRANSFERS, ph) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let _ = step_three_nodes_until_reply(mut n0, mut n1, mut n2, c0, mut rx0, .None, 500) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+
+    // Op 3: OP_EXPIRE_PENDING (primary stamps explicit now_ts into ClusterOp!)
+    nb_send_client_req(c0, mut sess0, .None, OP_EXPIRE_PENDING, []) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let rexp: WireFrame = step_three_nodes_until_reply(mut n0, mut n1, mut n2, c0, mut rx0, .None, 500) catch {
+        e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert rexp.status == STATUS_OK && wire_load_u64_le(rexp.payload, 0) == 1
+
+    for _ in 0..150 {
+        n0.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        if n0.applied_op() == 3 && n1.applied_op() == 3 && n2.applied_op() == 3 { break }
+    }
+    std.sys.Net.close_quiet(move c0)
+    n0.close_quiet()
+
+    // Elect node 1 in view 1
+    let dl: u64 = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < dl {
+        n1.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        n2.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        if n1.view() == 1 && n1.is_primary() && n2.view() == 1 && n2.status() == blood_vsr.ReplicaStatus.Normal { break }
+    }
+    assert n1.view() == 1 && n2.view() == 1
+
+    // Close nodes 1 and 2 cleanly and verify BYTE-FOR-BYTE IDENTICAL WAL FILES across all 3 replicas!
+    n1.close_quiet()
+    n2.close_quiet()
+    let bytes0: Vec<u8> = std.sys.Fs.read(wal0) catch { e => fail Error.Io("$e") }
+    let bytes1: Vec<u8> = std.sys.Fs.read(wal1) catch { e => fail Error.Io("$e") }
+    let bytes2: Vec<u8> = std.sys.Fs.read(wal2) catch { e => fail Error.Io("$e") }
+    assert !bytes0.is_empty() && bytes0 == bytes1 && bytes1 == bytes2
+
+    // Reopen nodes 1 & 2 via LiveClusterNode.open -> exact view=1, op=3, commit=3, applied=3 restored!
+    let r1: LiveClusterNode = LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 120, reconnect_backoff_ms: 10,
+    })?
+    let r2: LiveClusterNode = LiveClusterNode.open(wal2, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 2, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 120, reconnect_backoff_ms: 10,
+    }) catch { e => { r1.close_quiet(); fail e } }
+
+    assert r1.view() == 1 && r1.is_primary() && r1.op_num() == 3 && r1.commit_num() == 3 && r1.applied_op() == 3
+    assert r2.view() == 1 && !r2.is_primary() && r2.op_num() == 3 && r2.commit_num() == 3 && r2.applied_op() == 3
+
+    // Commit op 4 across restarted nodes 1 & 2!
+    let r_addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(19999u16),
+        std.sys.SocketAddr.localhost(r1.peer_port()),
+        std.sys.SocketAddr.localhost(r2.peer_port()),
+    ]
+    cnode_set_peer_addrs(mut r1, r_addrs) catch { e => { r2.close_quiet(); r1.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut r2, r_addrs) catch { e => { r2.close_quiet(); r1.close_quiet(); fail e } }
+    let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(r1.client_port()), .None) catch {
+        e => { r2.close_quiet(); r1.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c1, true) catch {
+        e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess1: AuthSession = AuthSession.new()
+    let tx4: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(400), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(9_000), 840u32, 1u16, 0,
+    )
+    let pt4: Vec<u8> = encode_transfers_payload([tx4]) catch {
+        e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail e }
+    }
+    nb_send_client_req(c1, mut sess1, .None, OP_POST_TRANSFERS, pt4) catch {
+        e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail e }
+    }
+    let rep4: WireFrame = step_two_nodes_until_reply(mut r1, mut r2, c1, mut rx1, .None, 500) catch {
+        e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail e }
+    }
+    assert rep4.status == STATUS_OK
+    for _ in 0..100 {
+        r1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail e } }
+        r2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c1); r2.close_quiet(); r1.close_quiet(); fail e } }
+        if r1.applied_op() == 4 && r2.applied_op() == 4 { break }
+    }
+    assert r1.applied_op() == 4 && r2.applied_op() == 4
+    std.sys.Net.close_quiet(move c1)
+    r1.close_quiet()
+    r2.close_quiet()
+
+    // Non-empty WAL with deleted .vsr sidecar MUST fail closed with ClusterDivergence!
+    std.sys.Fs.remove("${wal0}.vsr") catch { e => fail Error.Io("$e") }
+    let missing_res: Result<LiveClusterNode, Error> = try LiveClusterNode.open(wal0, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 120,
+    })
+    match move missing_res {
+        .Ok(bad_n) => { bad_n.close_quiet(); assert false }
+        .Err(Error.ClusterDivergence(_)) => {}
+        .Err(_) => { assert false }
+    }
+    // Mismatched replica_id on existing .vsr MUST fail closed with ClusterDivergence!
+    let mismatch_res: Result<LiveClusterNode, Error> = try LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 120,
+    })
+    match move mismatch_res {
+        .Ok(bad_n) => { bad_n.close_quiet(); assert false }
+        .Err(Error.ClusterDivergence(_)) => {}
+        .Err(_) => { assert false }
+    }
+}
+
+/// C3 + H1 Regression: Forged PeerEnvelopes (mismatched payload hash, missing Prepare payload,
+/// attached payload on Commit, bad routing, seq==0, replayed seq) MUST be rejected before mutating payloads or replica.
+test "C3 & H1: forged PeerEnvelope payload-hash poisoning, routing spoof, and peer seq replay rejected" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_c3_forged_peer_envelope_test()?
+    }
+}
+
+priv fn run_c3_forged_peer_envelope_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal1: str = "${tmp.path()}/c3_n1.wal"
+    let key: [u8; 32] = parse_auth_key_hex("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")?
+
+    let n1: LiveClusterNode = LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, auth_key: .Some(key), heartbeat_ms: 20, view_change_timeout_ms: 150,
+    })?
+    defer n1.close_quiet()
+
+    let good_op: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(1))?
+    let good_hash: u64 = cluster_payload_hash(good_op)
+    let entry: blood_vsr.LogEntry = blood_vsr.LogEntry {
+        op: 1, view: 0, client_id: 777, request_num: 1, payload_hash: good_hash,
+    }
+
+    // 1. Forged Prepare with mismatched payload bytes (poison attempt) -> rejected, payload NOT stored, op_num stays 0!
+    {
+        let p_poison: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move p_poison)
+        test_nb_send_peer_frame(p_poison, PeerEnvelope {
+            from_replica: 0, to_replica: 1, seq: 1, session_id: 1001,
+            message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry },
+            payloads: [AttachedPayload { client_id: 777, request_num: 1, payload: b"POISONED_BYTES" }],
+        }, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+    }
+    assert n1.op_num() == 0
+    assert cnode_payload_lookup(n1, 777, 1).is_none()
+
+    // 2. Forged Prepare with MISSING payload -> rejected, op_num stays 0!
+    {
+        let p_miss: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move p_miss)
+        test_nb_send_peer_frame(p_miss, PeerEnvelope {
+            from_replica: 0, to_replica: 1, seq: 1, session_id: 1002,
+            message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry },
+            payloads: [],
+        }, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+    }
+    assert n1.op_num() == 0
+
+    // 3. Forged Commit carrying an attached payload -> rejected, payload NOT stored!
+    {
+        let p_commit_pay: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move p_commit_pay)
+        test_nb_send_peer_frame(p_commit_pay, PeerEnvelope {
+            from_replica: 0, to_replica: 1, seq: 1, session_id: 1003,
+            message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+            payloads: [AttachedPayload { client_id: 888, request_num: 1, payload: good_op.clone() }],
+        }, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+    }
+    assert cnode_payload_lookup(n1, 888, 1).is_none()
+
+    // 4. Forged routing (to_replica != self_id or from_replica == self_id) -> rejected!
+    {
+        let p_route: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move p_route)
+        test_nb_send_peer_frame(p_route, PeerEnvelope {
+            from_replica: 1, to_replica: 1, seq: 1, session_id: 1004,
+            message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry },
+            payloads: [AttachedPayload { client_id: 777, request_num: 1, payload: good_op.clone() }],
+        }, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+    }
+    assert n1.op_num() == 0 && cnode_payload_lookup(n1, 777, 1).is_none()
+
+    // 5. H1: Valid seq=1 accepted, then replayed seq=1 on SAME connection rejected & closes peer_in!
+    {
+        let p_replay: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move p_replay)
+        let valid_prepare: PeerEnvelope = PeerEnvelope {
+            from_replica: 0, to_replica: 1, seq: 1, session_id: 2001,
+            message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry },
+            payloads: [AttachedPayload { client_id: 777, request_num: 1, payload: good_op.clone() }],
+        }
+        test_nb_send_peer_frame(p_replay, valid_prepare, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+        assert n1.op_num() == 1 && cnode_payload_lookup(n1, 777, 1).is_some()
+        let recv_before: u64 = cnode_peer_frames_recv(n1)
+        // Replay seq=1 on same socket -> MUST be rejected (peer_frames_recv does NOT increment, peer_in closed)!
+        test_nb_send_peer_frame(p_replay, valid_prepare, .Some(key))?
+        for _ in 0..10 { n1.step_once(1_000_000)? }
+        assert cnode_peer_frames_recv(n1) == recv_before
+        assert cnode_peer_in_count(n1) == 0
+    }
+}
+
+/// C4 Regression: Primary actively calls `retransmit_uncommitted()` on heartbeat tick so a transient
+/// peer disconnect never wedges an uncommitted op.
+test "C4: primary retransmit_uncommitted heals transient peer disconnect without client retry" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_c4_retransmit_test()?
+    }
+}
+
+priv fn run_c4_retransmit_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/c4_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+    })?
+    let n1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/c4_n1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+    }) catch { e => { n0.close_quiet(); fail e } }
+
+    // Initially give n0 no peer addrs -> initial Prepare cannot be sent; op 1 stays uncommitted!
+    let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch {
+        e => { n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c0, true) catch {
+        e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess0: AuthSession = AuthSession.new()
+    let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+    let pa: Vec<u8> = encode_accounts_payload([a1]) catch {
+        e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c0, mut sess0, .None, OP_CREATE_ACCOUNTS, pa) catch {
+        e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    for _ in 0..20 { n0.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e } } }
+    assert n0.op_num() == 1 && n0.commit_num() == 0
+
+    // Now wire peer addrs between n0 and n1 -> heartbeat retransmit_uncommitted() MUST commit op 1!
+    let addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(n0.peer_port()),
+        std.sys.SocketAddr.localhost(n1.peer_port()),
+        std.sys.SocketAddr.localhost(19998u16),
+    ]
+    cnode_set_peer_addrs(mut n0, addrs) catch { e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n1, addrs) catch { e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    let reply: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 500) catch {
+        e => { std.sys.Net.close_quiet(move c0); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert reply.op == OP_CREATE_ACCOUNTS && reply.status == STATUS_OK
+    assert n0.commit_num() == 1 && n0.applied_op() == 1
+
+    std.sys.Net.close_quiet(move c0)
+    n1.close_quiet()
+    n0.close_quiet()
+}
+
+/// C5 + H3 + M3 Regression:
+/// - Unauthenticated slowloris `peer_in` sockets are evicted on table-full AND on idle/frame timeout.
+/// - `peer_out[pid]` detects peer TCP FIN via `ev.readable` probe and closes cleanly.
+/// - Trickle slowloris on `PollServer` (sending 1B periodically) is evicted via `frame_timeout_ms`.
+test "C5, H3, M3: peer_in slowloris eviction, peer_out FIN probe, and PollServer trickle frame_timeout" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_c5_h3_m3_test()?
+    }
+}
+
+priv fn run_c5_h3_m3_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+
+    // 1. C5: Fill peer_in (replica_count * 4 = 12) with unauthenticated slowloris connections!
+    let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/c5_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, idle_timeout_ms: 60, frame_timeout_ms: 60, heartbeat_ms: 20, view_change_timeout_ms: 200, reconnect_backoff_ms: 10,
+    })?
+    let slow_peers: Vec<std.os.Fd> = []
+    for _ in 0..13 {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch {
+            e => {
+                for s in move slow_peers { std.sys.Net.close_quiet(move s) }
+                n0.close_quiet()
+                fail Error.Io("$e")
+            }
+        }
+        slow_peers.push(move fd)
+        n0.step_once(1_000_000) catch {
+            e => {
+                for s in move slow_peers { std.sys.Net.close_quiet(move s) }
+                n0.close_quiet()
+                fail e
+            }
+        }
+    }
+    // Opening 13th connection when max_peer_in == 12 MUST have evicted oldest unauthenticated peer_in!
+    assert cnode_peer_in_evicted(n0) >= 1
+    assert cnode_peer_in_count(n0) == 12
+
+    // Wait past idle_timeout_ms (60ms) -> ALL unauthenticated peer_in connections evicted!
+    let dl: u64 = std.sys.Clock.now() + 1_000_000_000
+    while cnode_peer_in_count(n0) > 0 && std.sys.Clock.now() < dl {
+        n0.step_once(5_000_000) catch {
+            e => {
+                for s in move slow_peers { std.sys.Net.close_quiet(move s) }
+                n0.close_quiet()
+                fail e
+            }
+        }
+    }
+    assert cnode_peer_in_count(n0) == 0 && cnode_peer_in_evicted(n0) >= 13
+    for s in move slow_peers { std.sys.Net.close_quiet(move s) }
+
+    // 2. H3: Establish peer_out from n0 -> n1, then close n1 -> n0 detects FIN on ev.readable & closes peer_out[1]!
+    let n1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/c5_n1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 1, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 200, reconnect_backoff_ms: 500,
+    }) catch { e => { n0.close_quiet(); fail e } }
+    let addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(n0.peer_port()),
+        std.sys.SocketAddr.localhost(n1.peer_port()),
+        std.sys.SocketAddr.localhost(19997u16),
+    ]
+    cnode_set_peer_addrs(mut n0, addrs) catch { e => { n1.close_quiet(); n0.close_quiet(); fail e } }
+    let hb_dl: u64 = std.sys.Clock.now() + 1_000_000_000
+    while !cnode_peer_out_connected(n0, 1) && std.sys.Clock.now() < hb_dl {
+        n0.step_once(2_000_000) catch { e => { n1.close_quiet(); n0.close_quiet(); fail e } }
+        n1.step_once(2_000_000) catch { e => { n1.close_quiet(); n0.close_quiet(); fail e } }
+    }
+    assert cnode_peer_out_connected(n0, 1)
+    // Close n1 cleanly (sends TCP FIN on peer socket!)
+    n1.close_quiet()
+    let fin_dl: u64 = std.sys.Clock.now() + 1_000_000_000
+    while cnode_peer_out_connected(n0, 1) && std.sys.Clock.now() < fin_dl {
+        n0.step_once(2_000_000) catch { e => { n0.close_quiet(); fail e } }
+    }
+    assert !cnode_peer_out_connected(n0, 1)
+    n0.close_quiet()
+
+    // 3. M3: Trickle slowloris on PollServer (1 byte every 10ms < idle_timeout_ms=500ms, > frame_timeout_ms=50ms) -> evicted!
+    let store: WalStore = WalStore.open("${tmp.path()}/m3.wal", std.os.SyncMode.Ordered)?
+    defer store.close_quiet()
+    let srv: PollServer = PollServer.bind(0u16, PollServerConfig {
+        idle_timeout_ms: 500, frame_timeout_ms: 50,
+    })?
+    defer srv.close_quiet()
+    let trickle: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.port()), .None) catch { e => fail Error.Io("$e") }
+    defer std.sys.Net.close_quiet(move trickle)
+    std.sys.Net.set_nonblocking(trickle, true) catch { e => fail Error.Io("$e") }
+    let t_dl: u64 = std.sys.Clock.now() + 1_000_000_000
+    let last_byte_ns: u64 = 0
+    while poll_server_total_evicted(srv) == 0 && std.sys.Clock.now() < t_dl {
+        let now: u64 = std.sys.Clock.now()
+        if now >= last_byte_ns + 10_000_000 {
+            let _ = try std.sys.Net.send(trickle, b"T")
+            last_byte_ns = now
+        }
+        let _ = srv.step_once(mut store, 5_000_000)?
+    }
+    assert poll_server_total_evicted(srv) >= 1 && poll_server_active_clients(srv) == 0
+}
+
+/// H5 + M4 + H2 Regression:
+/// - Pipelined write + read on the same connection executes in strict FIFO order (1 in-flight write/conn).
+/// - Isolated primary replies `ERR_CLUSTER_TIMEOUT` before idle disconnect.
+/// - M4: `strict_reads: true` rejects `OP_LOOKUP_ACCOUNT` and `OP_VERIFY_INVARIANTS` on backup with `ERR_NOT_PRIMARY:0`.
+/// - H5: Error requests count toward `max_requests_per_conn`.
+test "H5 & M4: FIFO pipelined write+read, quorum ClusterTimeout, strict linearizable reads, and error request cap" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_h5_m4_test()?
+    }
+}
+
+priv fn run_h5_m4_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+
+    // Prepare pipelined payload before opening linear cluster nodes.
+    let a7: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(7), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+    let id7: std.bytes.Bytes = std.bytes.Bytes.new()
+    blood_ledger.U128.write_le_into(blood_ledger.U128.from_u64(7), mut id7)
+    let pipe_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_CREATE_ACCOUNTS, STATUS_OK, encode_accounts_payload([a7])?, mut pipe_buf)?
+    encode_wire_frame(OP_LOOKUP_ACCOUNT, STATUS_OK, id7, mut pipe_buf)?
+
+    // 1. Live 3-node cluster for FIFO pipelining + M4 strict_reads check
+    {
+        let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/h5_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+            replica_id: 0, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 200, reconnect_backoff_ms: 10, max_requests_per_conn: 3,
+        })?
+        defer n0.close_quiet()
+        let n1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/h5_n1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+            replica_id: 1, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 200, reconnect_backoff_ms: 10,
+        })?
+        defer n1.close_quiet()
+        let addrs: Vec<std.sys.SocketAddr> = [
+            std.sys.SocketAddr.localhost(n0.peer_port()),
+            std.sys.SocketAddr.localhost(n1.peer_port()),
+            std.sys.SocketAddr.localhost(19996u16),
+        ]
+        cnode_set_peer_addrs(mut n0, addrs)?
+        cnode_set_peer_addrs(mut n1, addrs)?
+
+        // Pipeline CreateAccounts([#7]) + LookupAccount(#7) back-to-back in a single TCP send!
+        {
+            let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c0)
+            std.sys.Net.set_nonblocking(c0, true) catch { e => fail Error.Io("$e") }
+            let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+            std.sys.Net.send(c0, pipe_buf) catch { e => fail Error.Io("$e") }
+
+            let r_create: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 500)?
+            assert r_create.op == OP_CREATE_ACCOUNTS && r_create.status == STATUS_OK
+            let r_lookup: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 500)?
+            assert r_lookup.op == OP_LOOKUP_ACCOUNT && r_lookup.status == STATUS_OK
+            let found7: Option<blood_ledger.Account> = decode_account_reply(r_lookup.payload)?
+            assert found7.is_some()
+
+            // 3rd request (invalid op -> error) hits max_requests_per_conn=3 and closes connection cleanly!
+            let sess0: AuthSession = AuthSession.new()
+            nb_send_client_req(c0, mut sess0, .None, 99u8, [])?
+            let r_err: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 200)?
+            assert r_err.status == STATUS_ERR && r_err.payload == b"ERR_UNSUPPORTED_OP"
+        }
+
+        // M4: Backup node 1 with strict_reads=true MUST reject OP_LOOKUP_ACCOUNT & OP_VERIFY_INVARIANTS with ERR_NOT_PRIMARY:0!
+        {
+            let cb: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move cb)
+            std.sys.Net.set_nonblocking(cb, true) catch { e => fail Error.Io("$e") }
+            let rxb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sessb: AuthSession = AuthSession.new()
+            nb_send_client_req(cb, mut sessb, .None, OP_VERIFY_INVARIANTS, [])?
+            let r_b_inv: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, cb, mut rxb, .None, 200)?
+            assert r_b_inv.status == STATUS_ERR && r_b_inv.payload == b"ERR_NOT_PRIMARY:0"
+        }
+    }
+
+    // 2. H5: Quorum ClusterTimeout fires BEFORE idle_timeout_ms on an isolated primary!
+    let iso: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/h5_iso.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+        replica_id: 0, replica_count: 3, idle_timeout_ms: 1_000, write_timeout_ms: 60, heartbeat_ms: 20, view_change_timeout_ms: 200,
+    })?
+    defer iso.close_quiet()
+    let ci: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(iso.client_port()), .None) catch { e => fail Error.Io("$e") }
+    defer std.sys.Net.close_quiet(move ci)
+    std.sys.Net.set_nonblocking(ci, true) catch { e => fail Error.Io("$e") }
+    let rxi: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sessi: AuthSession = AuthSession.new()
+    nb_send_client_req(ci, mut sessi, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a7])?)?
+    let got_to: Option<WireFrame> = .None
+    let dl: u64 = std.sys.Clock.now() + 1_000_000_000
+    while got_to.is_none() && std.sys.Clock.now() < dl {
+        iso.step_once(5_000_000)?
+        got_to = nb_try_recv_frame(ci, mut rxi, .None)?
+    }
+    let f_to: WireFrame = got_to ?? fail Error.WireTruncated
+    assert f_to.op == OP_CREATE_ACCOUNTS && f_to.status == STATUS_ERR && f_to.payload == b"ERR_CLUSTER_TIMEOUT"
+}
+
+/// M1 & M2 Regression: Env var `TIGERBLOOD_AUTH_KEY`, all-zero key rejection, peer validation, and timeout bounds.
+test "M1 & M2: CLI/config validation rejects zero keys, zero/dup peer ports, colliding ports, and out-of-range timeouts" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        // M2: parse_peer_addrs rejects port 0, duplicates, < 3, and even counts
+        assert (try parse_peer_addrs("127.0.0.1:0,127.0.0.1:4001,127.0.0.1:4002")) is .Err(Error.InvalidArgs(_))
+        assert (try parse_peer_addrs("127.0.0.1:4001,127.0.0.1:4001,127.0.0.1:4002")) is .Err(Error.InvalidArgs(_))
+        assert (try parse_peer_addrs("127.0.0.1:4001,127.0.0.1:4002")) is .Err(Error.InvalidArgs(_))
+        assert (try parse_peer_addrs("127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003,127.0.0.1:4004")) is .Err(Error.InvalidArgs(_))
+        let good_peers: Vec<std.sys.SocketAddr> = parse_peer_addrs("localhost:4100,127.0.0.1:4101,127.0.0.1:4102")?
+        assert good_peers.len() == 3
+
+        // M2: PollServer.bind rejects idle_timeout_ms > MAX_TIMEOUT_MS and frame_timeout_ms > MAX_TIMEOUT_MS
+        let bad_p1: Result<PollServer, Error> = try PollServer.bind(0u16, PollServerConfig { idle_timeout_ms: MAX_TIMEOUT_MS + 1 })
+        match move bad_p1 {
+            .Ok(s) => { s.close_quiet(); assert false }
+            .Err(Error.InvalidArgs(_)) => {}
+            .Err(_) => { assert false }
+        }
+        let bad_p2: Result<PollServer, Error> = try PollServer.bind(0u16, PollServerConfig { frame_timeout_ms: MAX_TIMEOUT_MS + 1 })
+        match move bad_p2 {
+            .Ok(s) => { s.close_quiet(); assert false }
+            .Err(Error.InvalidArgs(_)) => {}
+            .Err(_) => { assert false }
+        }
+
+        // M2: LiveClusterConfig validation rejects heartbeat_ms == 0, vc <= hb, idle > MAX_TIMEOUT_MS
+        assert (try validate_live_cluster_config(LiveClusterConfig { replica_id: 0, replica_count: 3, heartbeat_ms: 0 })) is .Err(Error.InvalidArgs(_))
+        assert (try validate_live_cluster_config(LiveClusterConfig { replica_id: 0, replica_count: 3, heartbeat_ms: 100, view_change_timeout_ms: 100 })) is .Err(Error.InvalidArgs(_))
+        assert (try validate_live_cluster_config(LiveClusterConfig { replica_id: 0, replica_count: 3, idle_timeout_ms: MAX_TIMEOUT_MS + 1 })) is .Err(Error.InvalidArgs(_))
+        assert (try validate_live_cluster_config(LiveClusterConfig { replica_id: 0, replica_count: 3, reconnect_backoff_ms: MAX_TIMEOUT_MS + 1 })) is .Err(Error.InvalidArgs(_))
+        assert (try validate_live_cluster_config(LiveClusterConfig { replica_id: 0, replica_count: 3, write_timeout_ms: MAX_TIMEOUT_MS + 1 })) is .Err(Error.InvalidArgs(_))
+
+        // M1 + M2: CLI flag checks (client_port == peer_port, out-of-range timeouts, all-zero key)
+        assert (try run_cli(["cluster-node", "--id", "0", "--peers", "127.0.0.1:4200,127.0.0.1:4201,127.0.0.1:4202", "--client-port", "4200", "--data", "/tmp/unused.wal"])) is .Err(Error.InvalidArgs(_))
+        assert (try run_cli(["cluster-node", "--id", "0", "--peers", "127.0.0.1:4200,127.0.0.1:4201,127.0.0.1:4202", "--client-port", "4300", "--data", "/tmp/unused.wal", "--heartbeat-ms", "0"])) is .Err(Error.InvalidArgs(_))
+        assert (try run_cli(["cluster-node", "--id", "0", "--peers", "127.0.0.1:4200,127.0.0.1:4201,127.0.0.1:4202", "--client-port", "4300", "--data", "/tmp/unused.wal", "--heartbeat-ms", "200", "--view-change-ms", "200"])) is .Err(Error.InvalidArgs(_))
+        assert (try run_cli(["start", "--idle-ms", "86400001"])) is .Err(Error.InvalidArgs(_))
+        assert (try run_cli(["ping", "--auth-key", "0000000000000000000000000000000000000000000000000000000000000000"])) is .Err(Error.InvalidArgs(_))
+
+        // M1: resolve_auth_key returns explicit flag key directly
+        let k: [u8; 32] = parse_auth_key_hex("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")?
+        assert resolve_auth_key(.Some(k))? == .Some(k)
+    }
+}
+
+/// H2 & Pure Networking Helper Boundary Tests:
+/// Verifies `compact_tx_buffer`, `compute_client_interest`, `is_deadline_elapsed`, `rx_exceeds_cap`,
+/// `verify_peer_envelope_before_mutate`, `collect_attached_payloads`, and `PollServer` caps (`max_clients`,
+/// `max_requests_per_conn`, poisoned store, and `MAX_TIMEOUT_MS` exact boundary).
+test "H2 & pure helpers: tx compaction, interest truth table, rx cap, deadlines, payload collection, and PollServer limits" {
+    // 1. compact_tx_buffer exact boundaries
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_bytes(Vec.filled(100, 1u8))
+    assert compact_tx_buffer(mut b1, 100) == 0 && b1.is_empty()
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_bytes(Vec.filled(100, 2u8))
+    // offset * 2 == 98 < 100 and offset < TX_COMPACT_MIN_OFFSET -> does NOT compact
+    assert compact_tx_buffer(mut b2, 49) == 49 && b2.len() == 100
+    // offset * 2 == 100 >= 100 -> DOES compact!
+    assert compact_tx_buffer(mut b2, 50) == 0 && b2.len() == 50
+
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_bytes(Vec.filled(200_000, 3u8))
+    assert compact_tx_buffer(mut b3, TX_COMPACT_MIN_OFFSET - 1) == TX_COMPACT_MIN_OFFSET - 1 && b3.len() == 200_000
+    assert compact_tx_buffer(mut b3, TX_COMPACT_MIN_OFFSET) == 0 && b3.len() == 200_000 - TX_COMPACT_MIN_OFFSET
+
+    // 2. compute_client_interest truth table (closing, peer_eof, paused_read, has_tx)
+    let rw: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let ro: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let wo: std.sys.Interest = std.sys.Interest.of(.Writable)
+    assert compute_client_interest(false, false, false, true) == .Some(rw)
+    assert compute_client_interest(false, false, false, false) == .Some(ro)
+    assert compute_client_interest(true, false, false, true) == .Some(wo)
+    assert compute_client_interest(true, false, false, false) == .None
+    assert compute_client_interest(false, true, false, true) == .Some(wo)
+    assert compute_client_interest(false, true, false, false) == .None
+    assert compute_client_interest(false, false, true, true) == .Some(wo)
+    assert compute_client_interest(false, false, true, false) == .None
+
+    // 3. is_deadline_elapsed & rx_exceeds_cap exact boundaries
+    assert !is_deadline_elapsed(100, 0, 0)
+    assert !is_deadline_elapsed(99, 50, 50)
+    assert is_deadline_elapsed(100, 50, 50)
+    assert !is_deadline_elapsed(40, 50, 10)
+    assert !rx_exceeds_cap(MAX_RX_BUFFER_BYTES)
+    assert rx_exceeds_cap(MAX_RX_BUFFER_BYTES + 1)
+
+    // 4. verify_peer_envelope_before_mutate & collect_attached_payloads
+    let ps: ClusterPayloadStore = ClusterPayloadStore.new()
+    let raw1: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(10))?
+    let raw2: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(20))?
+    let h1: u64 = cluster_payload_hash(raw1)
+    let h2: u64 = cluster_payload_hash(raw2)
+    ps.put_raw(1, 1, raw1.clone())?
+    ps.put_raw(1, 2, raw2.clone())?
+    let le1: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: h1 }
+    let le2: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 2, view: 0, client_id: 1, request_num: 2, payload_hash: h2 }
+
+    // Uncommitted entry (op 2 > commit 1) prioritized FIRST in DoViewChange / StartView
+    let dvc_att: Vec<AttachedPayload> = collect_attached_payloads(
+        ps,
+        blood_vsr.VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 2, commit_num: 1, replica_id: 0, log: [le1, le2] },
+    )
+    assert dvc_att.len() == 2 && dvc_att[0].request_num == 2 && dvc_att[1].request_num == 1
+    let sv_att: Vec<AttachedPayload> = collect_attached_payloads(
+        ps,
+        blood_vsr.VsrMessage.StartView { view: 1, op_num: 2, commit_num: 1, log: [le1, le2] },
+    )
+    assert sv_att.len() == 2 && sv_att[0].request_num == 2 && sv_att[1].request_num == 1
+
+    // Prepare with already-stored payload and empty attached list succeeds; missing payload fails; wrong hash fails
+    assert verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: le1 },
+        payloads: [],
+    })
+    let le3: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 3, view: 0, client_id: 9, request_num: 1, payload_hash: h1 }
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 3, commit: 0, entry: le3 },
+        payloads: [],
+    })
+    // Conflicting duplicate attached payloads in StartView rejected
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.StartView { view: 1, op_num: 2, commit_num: 1, log: [le1, le2] },
+        payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: raw2.clone() }],
+    })
+    // Unknown client_id/request_num in StartView attached payload rejected
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.StartView { view: 1, op_num: 1, commit_num: 1, log: [le1] },
+        payloads: [AttachedPayload { client_id: 99, request_num: 1, payload: raw1.clone() }],
+    })
+    // Valid DoViewChange attached payloads accepted
+    assert verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 2, commit_num: 1, replica_id: 0, log: [le1, le2] },
+        payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: raw1 }],
+    })
+
+    // 5. PollServer exact MAX_TIMEOUT_MS boundary, max_clients cap, max_requests_per_conn cap, and poisoned store
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+        defer tmp.close_quiet()
+        let store: WalStore = WalStore.open("${tmp.path()}/h2_poll.wal", std.os.SyncMode.Ordered)?
+        defer store.close_quiet()
+
+        // Exact MAX_TIMEOUT_MS accepted by PollServer.bind and validate_live_cluster_config
+        let srv_max: PollServer = PollServer.bind(0u16, PollServerConfig {
+            max_clients: 1,
+            idle_timeout_ms: MAX_TIMEOUT_MS,
+            frame_timeout_ms: MAX_TIMEOUT_MS,
+            max_requests_per_conn: 1,
+        })?
+        defer srv_max.close_quiet()
+        validate_live_cluster_config(LiveClusterConfig {
+            replica_id: 0,
+            replica_count: 3,
+            idle_timeout_ms: MAX_TIMEOUT_MS,
+            frame_timeout_ms: MAX_TIMEOUT_MS,
+            heartbeat_ms: 1,
+            view_change_timeout_ms: MAX_TIMEOUT_MS,
+            reconnect_backoff_ms: MAX_TIMEOUT_MS,
+            write_timeout_ms: MAX_TIMEOUT_MS,
+        })?
+
+        // max_clients == 1: 1st client accepted, 2nd rejected cleanly, 1st serves 1 request & closes (max_requests_per_conn == 1)
+        let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_max.port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.set_nonblocking(c1, true) catch { e => fail Error.Io("$e") }
+        let _ = srv_max.step_once(mut store, 5_000_000)?
+        assert poll_server_active_clients(srv_max) == 1
+
+        let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv_max.port()), .None) catch { e => fail Error.Io("$e") }
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = srv_max.step_once(mut store, 5_000_000)?
+        assert poll_server_active_clients(srv_max) == 1
+
+        let sess1: AuthSession = AuthSession.new()
+        let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb_send_client_req(c1, mut sess1, .None, OP_PING, [])?
+        let got: Option<WireFrame> = .None
+        for _ in 0..100 {
+            let _ = srv_max.step_once(mut store, 2_000_000)?
+            got = nb_try_recv_frame(c1, mut rx1, .None)?
+            if got.is_some() { break }
+        }
+        assert got.is_some()
+        for _ in 0..20 { let _ = srv_max.step_once(mut store, 1_000_000)? }
+        assert poll_server_active_clients(srv_max) == 0
+
+        // Poisoned store fails PollServer.step_once immediately with StorePoisoned!
+        wal_store_mark_poisoned(mut store)
+        assert (try srv_max.step_once(mut store, 1_000_000)) == .Err(Error.StorePoisoned)
+    }
+}
+
+/// Exhaustive pure & live mutant-crusher tests for `pop_next_client_frame`, `is_valid_primary_contact`,
+/// `decode_vsr_checkpoint`, `verify_peer_envelope_before_mutate`, `LiveClusterNode` client error paths,
+/// and `PollServer` auth request cap + poisoned banner server.
+test "Exhaustive mutant-crusher: frame extractor, primary contact, checkpoint guards, and live cluster error paths" {
+    // 1. Exact make_vsr_client_id bit layout & parse_peer_addrs empty + mismatched peer_addrs
+    assert make_vsr_client_id(0, 0, 1) == ((1u64 << 48) | 1u64)
+    assert make_vsr_client_id(2, 5, 9) == ((3u64 << 48) | (5u64 << 32) | 9u64)
+    assert (try parse_peer_addrs("")) is .Err(Error.InvalidArgs(_))
+    assert (try validate_live_cluster_config(LiveClusterConfig {
+        replica_id: 0,
+        replica_count: 3,
+        peer_addrs: [std.sys.SocketAddr.localhost(4001u16)],
+    })) is .Err(Error.InvalidArgs(_))
+
+    // 2. pop_next_client_frame: TGBL & TGB2 every single boundary
+    let key: [u8; 32] = parse_auth_key_hex("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")?
+    let wrong_key: [u8; 32] = parse_auth_key_hex("ff34567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")?
+    let sess: AuthSession = AuthSession.new()
+    let fstart: u64 = 100
+
+    // TGBL: < 12B -> NeedMore; exact 12B invalid header -> Corrupt; partial body -> NeedMore; corrupt CRC -> Corrupt; pipelined -> resets fstart
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(Vec.filled(11, 0u8))
+    assert pop_next_client_frame(mut rx, mut sess, .None, 200, mut fstart) == ClientFramePop.NeedMore
+    rx.push_byte(0u8)
+    assert pop_next_client_frame(mut rx, mut sess, .None, 200, mut fstart) == ClientFramePop.Corrupt
+
+    rx.clear()
+    encode_wire_frame(OP_PING, STATUS_OK, b"hi", mut rx)?
+    let partial_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    partial_rx.push_bytes(rx.view_range(0, rx.len() - 1))
+    assert pop_next_client_frame(mut partial_rx, mut sess, .None, 200, mut fstart) == ClientFramePop.NeedMore
+    let bad_crc_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_crc_rx.push_bytes(rx)
+    let bc: [u8] = bad_crc_rx.slice_mut(bad_crc_rx.len() - 1, bad_crc_rx.len())
+    bc[0] = bc[0] ^ 1u8
+    assert pop_next_client_frame(mut bad_crc_rx, mut sess, .None, 200, mut fstart) == ClientFramePop.Corrupt
+
+    // Pipelined 2 TGBL frames: after 1st frame fstart becomes now_ns (200), after 2nd frame fstart becomes 0!
+    encode_wire_frame(OP_PING, STATUS_OK, [], mut rx)?
+    assert pop_next_client_frame(mut rx, mut sess, .None, 200, mut fstart) is ClientFramePop.Frame(_)
+    assert fstart == 200
+    assert pop_next_client_frame(mut rx, mut sess, .None, 300, mut fstart) is ClientFramePop.Frame(_)
+    assert fstart == 0
+
+    // TGB2: < 4B -> NeedMore; exact 4B TGBL -> AuthFailed; 19B -> NeedMore; 20B bad magic -> Corrupt; 20B bad dir -> AuthFailed
+    let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx2.push_bytes(b"TGB")
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.NeedMore
+    rx2.push_byte('L')
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.AuthFailed
+
+    rx2.clear()
+    rx2.push_bytes(Vec.filled(19, 0x55u8))
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.NeedMore
+    rx2.push_byte(0x55u8)
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.Corrupt
+
+    // TGB2 20B valid magic with bad direction -> AuthFailed
+    rx2.clear()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, [], key, mut rx2)?
+    let bad_dir_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_dir_rx.push_bytes(rx2.view_range(0, WIRE2_HEADER_LEN))
+    let bd: [u8] = bad_dir_rx.slice_mut(7, 8)
+    bd[0] = 9u8
+    assert pop_next_client_frame(mut bad_dir_rx, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.AuthFailed
+
+    // TGB2 partial body -> NeedMore; wrong key -> AuthFailed; valid seq 1 + seq 2 pipelined -> Frame, then replay seq 2 -> AuthFailed!
+    let part2: std.bytes.Bytes = std.bytes.Bytes.new()
+    part2.push_bytes(rx2.view_range(0, rx2.len() - 1))
+    assert pop_next_client_frame(mut part2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.NeedMore
+    let bad_mac2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, [], wrong_key, mut bad_mac2)?
+    assert pop_next_client_frame(mut bad_mac2, mut sess, .Some(key), 400, mut fstart) == ClientFramePop.AuthFailed
+
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 2, [], key, mut rx2)?
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 400, mut fstart) is ClientFramePop.Frame(_)
+    assert fstart == 400
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 500, mut fstart) is ClientFramePop.Frame(_)
+    assert fstart == 0
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 2, [], key, mut rx2)?
+    assert pop_next_client_frame(mut rx2, mut sess, .Some(key), 600, mut fstart) == ClientFramePop.AuthFailed
+
+    // 3. is_valid_primary_contact truth table
+    let vcfg: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(3) catch { e => fail Error.Vsr(e) }
+    assert !is_valid_primary_contact(vcfg, 0, 0u8, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 1, 1, false, 0, true, blood_vsr.ReplicaStatus.Normal, 1, 1)
+    assert !is_valid_primary_contact(vcfg, 2, VSR_TAG_PREPARE, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 1, false, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 2, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 1, false, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 1, false, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE, 0, 1, true, blood_vsr.ReplicaStatus.Normal, 0, 0, true, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert is_valid_primary_contact(vcfg, 0, VSR_TAG_COMMIT, 0, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, false, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_COMMIT, 0, 0, true, blood_vsr.ReplicaStatus.ViewChange, 0, 0, false, 0, false, blood_vsr.ReplicaStatus.ViewChange, 0, 0)
+    assert is_valid_primary_contact(vcfg, 1, VSR_TAG_START_VIEW, 1, 0, true, blood_vsr.ReplicaStatus.ViewChange, 1, 0, false, 0, false, blood_vsr.ReplicaStatus.Normal, 1, 1)
+    assert !is_valid_primary_contact(vcfg, 1, VSR_TAG_START_VIEW, 1, 0, true, blood_vsr.ReplicaStatus.ViewChange, 1, 0, false, 0, false, blood_vsr.ReplicaStatus.ViewChange, 1, 0)
+    assert !is_valid_primary_contact(vcfg, 0, VSR_TAG_PREPARE_OK, 0, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, false, blood_vsr.ReplicaStatus.Normal, 0, 0)
+
+    // 4. decode_vsr_checkpoint exhaustive guards (exact empty 104B, bad status_tag, op/commit/applied/normal_view, truncated payloads, trailing byte)
+    let empty_ckpt: VsrCheckpoint = VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: 0, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: [], payloads: [],
+    }
+    let raw_empty: Vec<u8> = encode_vsr_checkpoint(empty_ckpt)?
+    assert raw_empty.len() == VSR_CKPT_HEADER_LEN + 8
+    assert decode_vsr_checkpoint(raw_empty)? == empty_ckpt
+    assert (try decode_vsr_checkpoint(raw_empty[0..(raw_empty.len() - 1)])) == .Err(Error.WireTruncated)
+
+    let resign_ckpt: fn(Vec<u8>) -> Vec<u8> = |buf: Vec<u8>| {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(buf[0..(buf.len() - 4)])
+        let crc: u32 = blood_ledger.crc32_ieee(out)
+        out.push_u32_le(crc)
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    // status_tag == 3u8 -> WireCorrupt
+    let b_st: Vec<u8> = raw_empty.clone()
+    b_st[5] = 3u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_st))) == .Err(Error.WireCorrupt)
+
+    // log_len != op_num (op_num = 1, log_len = 0) -> WireCorrupt
+    let b_op: Vec<u8> = raw_empty.clone()
+    b_op[40] = 1u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_op))) == .Err(Error.WireCorrupt)
+
+    // commit_num > op_num -> WireCorrupt
+    let b_cm: Vec<u8> = raw_empty.clone()
+    b_cm[48] = 1u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_cm))) == .Err(Error.WireCorrupt)
+
+    // applied_op > commit_num -> WireCorrupt
+    let b_ap: Vec<u8> = raw_empty.clone()
+    b_ap[56] = 1u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_ap))) == .Err(Error.WireCorrupt)
+
+    // normal_view > view -> WireCorrupt
+    let b_nv: Vec<u8> = raw_empty.clone()
+    b_nv[32] = 1u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_nv))) == .Err(Error.WireCorrupt)
+
+    // payload_count == 1 with truncated payload header (< 20B) -> WireTruncated
+    let b_pt: Vec<u8> = raw_empty.clone()
+    b_pt[96] = 1u8
+    assert (try decode_vsr_checkpoint(resign_ckpt(b_pt))) == .Err(Error.WireTruncated)
+
+    // payload_count == 1 with p_len > PEER_MAX_PAYLOAD_BYTES -> WireTruncated
+    let b_pl: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_pl.push_bytes(raw_empty[0..96])
+    b_pl.push_u32_le(1u32)
+    b_pl.push_u64_le(1)
+    b_pl.push_u64_le(1)
+    b_pl.push_u32_le((PEER_MAX_PAYLOAD_BYTES + 1).to_u32())
+    b_pl.push_u32_le(blood_ledger.crc32_ieee(b_pl))
+    assert (try decode_vsr_checkpoint(b_pl)) == .Err(Error.WireTruncated)
+
+    // Trailing byte inside valid-CRC checkpoint -> WireCorrupt
+    let b_tr: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_tr.push_bytes(raw_empty[0..(raw_empty.len() - 4)])
+    b_tr.push_byte(0u8)
+    b_tr.push_u32_le(blood_ledger.crc32_ieee(b_tr))
+    assert (try decode_vsr_checkpoint(b_tr)) == .Err(Error.WireCorrupt)
+
+    // restore_replica_from_checkpoint: view 1 primary with commit_num == 0 (uncommitted entry!) + bad op mismatch fails ClusterDivergence
+    let e_uncomm: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 1, client_id: 50, request_num: 1, payload_hash: 0x11u64 }
+    let r_uncomm: blood_vsr.Replica = restore_replica_from_checkpoint(vcfg, VsrCheckpoint {
+        replica_count: 3, replica_id: 1, view: 1, normal_view: 1, status_tag: 0u8,
+        op_num: 1, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: [e_uncomm], payloads: [],
+    })?
+    assert r_uncomm.view() == 1 && r_uncomm.op_num() == 1 && r_uncomm.commit_num() == 0
+    assert (try restore_replica_from_checkpoint(vcfg, VsrCheckpoint {
+        replica_count: 3, replica_id: 2, view: 1, normal_view: 1, status_tag: 0u8,
+        op_num: 1, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32,
+        log: [blood_vsr.LogEntry { op: 99, view: 1, client_id: 50, request_num: 1, payload_hash: 0x11u64 }],
+        payloads: [],
+    })) is .Err(Error.ClusterDivergence(_))
+
+    // 5. verify_peer_envelope_before_mutate: single-field mismatch & duplicate conflict cases
+    let ps: ClusterPayloadStore = ClusterPayloadStore.new()
+    let raw1: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(10))?
+    let raw2: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(20))?
+    let h1: u64 = cluster_payload_hash(raw1)
+    let le1: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 10, request_num: 20, payload_hash: h1 }
+    ps.put_raw(10, 20, raw2.clone())?
+    // Matching client_id, wrong request_num -> false
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: le1 },
+        payloads: [AttachedPayload { client_id: 10, request_num: 99, payload: raw1.clone() }],
+    })
+    // Wrong client_id, matching request_num -> false
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: le1 },
+        payloads: [AttachedPayload { client_id: 99, request_num: 20, payload: raw1.clone() }],
+    })
+    // Existing payload conflict in store -> false
+    assert !verify_peer_envelope_before_mutate(ps, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: le1 },
+        payloads: [AttachedPayload { client_id: 10, request_num: 20, payload: raw1.clone() }],
+    })
+
+    // 6. Live TCP error paths on LiveClusterNode (verify connection stays alive via follow-up OP_PING!) + PollServer auth cap + poisoned banner
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+        defer tmp.close_quiet()
+
+        // PollServer TGB2 auth + max_requests_per_conn == 1 + poisoned run_poll_tcp_server_with_banner
+        {
+            let st: WalStore = WalStore.open("${tmp.path()}/poll_auth_cap.wal", std.os.SyncMode.Ordered)?
+            defer st.close_quiet()
+            let srv: PollServer = PollServer.bind(0u16, PollServerConfig {
+                max_requests_per_conn: 1, auth_key: .Some(key),
+            })?
+            defer srv.close_quiet()
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c)
+            std.sys.Net.set_nonblocking(c, true) catch { e => fail Error.Io("$e") }
+            let cs: AuthSession = AuthSession.new()
+            let crx: std.bytes.Bytes = std.bytes.Bytes.new()
+            nb_send_client_req(c, mut cs, .Some(key), OP_PING, [])?
+            let got: Option<WireFrame> = .None
+            for _ in 0..100 {
+                let _ = srv.step_once(mut st, 2_000_000)?
+                got = nb_try_recv_frame(c, mut crx, .Some(key))?
+                if got.is_some() { break }
+            }
+            assert got.is_some()
+            for _ in 0..20 { let _ = srv.step_once(mut st, 1_000_000)? }
+            assert poll_server_active_clients(srv) == 0
+        }
+
+        // LiveClusterNode client error paths: nonzero ts, timeout > MAX, non-empty PING/STATUS/EXPIRE, followed by OP_PING on SAME conn!
+        {
+            let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/err_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3, auth_key: .Some(key), heartbeat_ms: 25, view_change_timeout_ms: 200,
+            })?
+            defer n0.close_quiet()
+
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c)
+            std.sys.Net.set_nonblocking(c, true) catch { e => fail Error.Io("$e") }
+            let cs: AuthSession = AuthSession.new()
+            let crx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+            let bad_acct: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 99)
+            let bad_tx_ts: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128_ONE, 840u32, 1u16, 99,
+            )
+            let bad_tx_to: blood_ledger.Transfer = blood_ledger.Transfer {
+                timeout: MAX_TRANSFER_TIMEOUT + 1,
+                ..blood_ledger.Transfer.new(
+                    blood_ledger.U128.from_u64(2), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                    blood_ledger.U128_ONE, 840u32, 1u16, 0,
+                )
+            }
+
+            let err_reqs: Vec<(u8, Vec<u8>, Vec<u8>)> = [
+                (OP_PING, b"junk", b"ERR_WIRE_CORRUPT"),
+                (OP_CLUSTER_STATUS, b"junk", b"ERR_WIRE_CORRUPT"),
+                (OP_EXPIRE_PENDING, b"junk", b"ERR_WIRE_CORRUPT"),
+                (OP_CREATE_ACCOUNTS, encode_accounts_payload([bad_acct])?, b"ERR_CLIENT_TIMESTAMP_FORBIDDEN"),
+                (OP_POST_TRANSFERS, encode_transfers_payload([bad_tx_ts])?, b"ERR_CLIENT_TIMESTAMP_FORBIDDEN"),
+                (OP_POST_TRANSFERS, encode_transfers_payload([bad_tx_to])?, b"ERR_TIMEOUT_TOO_LARGE"),
+            ]
+            for i in 0..err_reqs.len() {
+                let (op, pay, want_err) = err_reqs[i]
+                nb_send_client_req(c, mut cs, .Some(key), op, pay)?
+                let got: Option<WireFrame> = .None
+                for _ in 0..100 {
+                    n0.step_once(2_000_000)?
+                    got = nb_try_recv_frame(c, mut crx, .Some(key))?
+                    if got.is_some() { break }
+                }
+                let f: WireFrame = got ?? fail Error.WireTruncated
+                assert f.op == op && f.status == STATUS_ERR && f.payload == want_err
+            }
+            // Connection MUST still be alive for OP_PING!
+            nb_send_client_req(c, mut cs, .Some(key), OP_PING, [])?
+            let got_p: Option<WireFrame> = .None
+            for _ in 0..100 {
+                n0.step_once(2_000_000)?
+                got_p = nb_try_recv_frame(c, mut crx, .Some(key))?
+                if got_p.is_some() { break }
+            }
+            let fp: WireFrame = got_p ?? fail Error.WireTruncated
+            assert fp.op == OP_PING && fp.status == STATUS_OK && fp.payload == b"PONG"
+
+            // Unauth TGBL sent to TGB2 LiveClusterNode -> ERR_AUTH_FAILED with op=0u8 (L1)!
+            let cu: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move cu)
+            std.sys.Net.set_nonblocking(cu, true) catch { e => fail Error.Io("$e") }
+            let urx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ubuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_wire_frame(0x77u8, STATUS_OK, [], mut ubuf)?
+            std.sys.Net.send(cu, ubuf) catch { e => fail Error.Io("$e") }
+            let got_u: Option<WireFrame> = .None
+            for _ in 0..100 {
+                n0.step_once(2_000_000)?
+                got_u = nb_try_recv_frame(cu, mut urx, .Some(key))?
+                if got_u.is_some() { break }
+            }
+            let fu: WireFrame = got_u ?? fail Error.WireTruncated
+            assert fu.op == 0u8 && fu.status == STATUS_ERR && fu.payload == b"ERR_AUTH_FAILED"
+        }
+    }
+}
+
+/// Win C Targeted Mutant-Crusher: exercises every remaining edge in `effective_cluster_timeouts_ns`,
+/// `is_view_installed`, `should_evict_peer_in`, `encode_vsr_checkpoint`/`decode_vsr_checkpoint`,
+/// `collect_log_payloads`, `verify_log_attached_payloads`, `is_valid_primary_contact`, `cnode_process_peer_rx`,
+/// `cnode_fail_pending_not_primary`, `cnode_remove_client`, exact `MAX_TRANSFER_TIMEOUT`, and poisoned node!
+test "Win C mutant-crusher: timeouts, view-install, peer eviction, checkpoint limits, step-down, and poison" {
+    // 1. effective_cluster_timeouts_ns, is_view_installed, should_evict_peer_in
+    let (w1, i1, f1) = effective_cluster_timeouts_ns(LiveClusterConfig {
+        replica_id: 0, replica_count: 3, idle_timeout_ms: 400, frame_timeout_ms: 80, write_timeout_ms: 50,
+    })
+    assert w1 == 50_000_000 && i1 == 400_000_000 && f1 == 80_000_000
+    let (w2, i2, f2) = effective_cluster_timeouts_ns(LiveClusterConfig {
+        replica_id: 0, replica_count: 3, idle_timeout_ms: 400, frame_timeout_ms: 0, write_timeout_ms: 0,
+    })
+    assert w2 == 300_000_000 && i2 == 400_000_000 && f2 == 400_000_000
+    let (w3, i3, f3) = effective_cluster_timeouts_ns(LiveClusterConfig {
+        replica_id: 0, replica_count: 3, idle_timeout_ms: 0, frame_timeout_ms: 0, write_timeout_ms: 0, view_change_timeout_ms: 600,
+    })
+    assert w3 == 2_400_000_000 && i3 == 0 && f3 == 0
+
+    assert !is_view_installed(blood_vsr.ReplicaStatus.Normal, 0, blood_vsr.ReplicaStatus.Normal, 0)
+    assert is_view_installed(blood_vsr.ReplicaStatus.Normal, 0, blood_vsr.ReplicaStatus.Normal, 1)
+    assert is_view_installed(blood_vsr.ReplicaStatus.ViewChange, 1, blood_vsr.ReplicaStatus.Normal, 1)
+    assert !is_view_installed(blood_vsr.ReplicaStatus.ViewChange, 1, blood_vsr.ReplicaStatus.ViewChange, 2)
+
+    assert should_evict_peer_in(false, 0, 0, 0, 100, 100, 500, 200)
+    assert !should_evict_peer_in(false, 0, 0, 0, 99, 100, 500, 200)
+    assert should_evict_peer_in(true, 0, 0, 0, 500, 100, 500, 200)
+    assert !should_evict_peer_in(true, 0, 10, 0, 500, 100, 500, 200)
+    assert should_evict_peer_in(true, 0, 490, 300, 500, 100, 500, 200)
+    assert !should_evict_peer_in(true, 0, 490, 0, 500, 100, 500, 200)
+
+    // 2. validate_live_cluster_config frame_timeout_ms > MAX_TIMEOUT_MS
+    assert (try validate_live_cluster_config(LiveClusterConfig {
+        replica_id: 0, replica_count: 3, frame_timeout_ms: MAX_TIMEOUT_MS + 1,
+    })) is .Err(Error.InvalidArgs(_))
+
+    // 3. is_valid_primary_contact remaining branches
+    let vcfg: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(3) catch { e => fail Error.Vsr(e) }
+    assert !is_valid_primary_contact(vcfg, 0, 0u8, 1, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0, false, 0, true, blood_vsr.ReplicaStatus.Normal, 0, 0)
+    assert !is_valid_primary_contact(vcfg, 1, VSR_TAG_START_VIEW, 1, 0, true, blood_vsr.ReplicaStatus.ViewChange, 1, 0, false, 0, false, blood_vsr.ReplicaStatus.Normal, 2, 1)
+    assert !is_valid_primary_contact(vcfg, 1, VSR_TAG_START_VIEW, 1, 0, true, blood_vsr.ReplicaStatus.ViewChange, 1, 0, false, 0, false, blood_vsr.ReplicaStatus.Normal, 1, 0)
+
+    // 4. encode_vsr_checkpoint & decode_vsr_checkpoint exhaustive per-byte magic/version/reserved/status_tag=2/limits
+    let e0: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: 1 }
+    let max_log: Vec<blood_vsr.LogEntry> = Vec.filled(PEER_MAX_LOG_ENTRIES, e0)
+    let max_aps: Vec<AttachedPayload> = Vec.filled(PEER_MAX_ATTACHED_PAYLOADS, AttachedPayload { client_id: 1, request_num: 1, payload: [] })
+    let ok_max: Vec<u8> = encode_vsr_checkpoint(VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 2u8,
+        op_num: PEER_MAX_LOG_ENTRIES, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: max_log.clone(), payloads: max_aps.clone(),
+    })?
+    assert decode_vsr_checkpoint(ok_max)?.status_tag == 2u8
+
+    let over_log: Vec<blood_vsr.LogEntry> = max_log.clone()
+    over_log.push(e0)
+    assert (try encode_vsr_checkpoint(VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: over_log.len(), commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: over_log, payloads: [],
+    })) == .Err(Error.BatchTooLarge)
+    let over_aps: Vec<AttachedPayload> = max_aps.clone()
+    over_aps.push(AttachedPayload { client_id: 1, request_num: 2, payload: [] })
+    assert (try encode_vsr_checkpoint(VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: 0, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: [], payloads: over_aps,
+    })) == .Err(Error.BatchTooLarge)
+
+    // Flip EACH byte 0..5 and reserved 6..8 individually in VSR checkpoint header -> WireCorrupt
+    let base_ckpt: Vec<u8> = encode_vsr_checkpoint(VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: 0, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: [], payloads: [],
+    })?
+    let resign: fn(Vec<u8>) -> Vec<u8> = |buf: Vec<u8>| {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(buf[0..(buf.len() - 4)])
+        out.push_u32_le(blood_ledger.crc32_ieee(out))
+        std.bytes.Bytes.into_vec(move out)
+    }
+    for pos in 0..8 {
+        if pos == 5 { continue }
+        let mut_b: Vec<u8> = base_ckpt.clone()
+        mut_b[pos] = mut_b[pos] ^ 0xFFu8
+        assert (try decode_vsr_checkpoint(resign(mut_b))) == .Err(Error.WireCorrupt)
+    }
+    // Decoder forged payload_count > PEER_MAX_ATTACHED_PAYLOADS -> BatchTooLarge
+    let b_pc: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_pc.push_bytes(base_ckpt[0..96])
+    b_pc.push_u32_le((PEER_MAX_ATTACHED_PAYLOADS + 1).to_u32())
+    b_pc.push_u32_le(blood_ledger.crc32_ieee(b_pc))
+    assert (try decode_vsr_checkpoint(b_pc)) == .Err(Error.BatchTooLarge)
+    // Decoder forged log_len=1, op_num=1 with missing 40B log entry -> WireTruncated
+    let b_tl: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_tl.push_bytes(base_ckpt[0..40])
+    b_tl.push_u64_le(1)
+    b_tl.push_bytes(base_ckpt[48..92])
+    b_tl.push_u32_le(1u32)
+    b_tl.push_u32_le(0u32)
+    b_tl.push_u32_le(blood_ledger.crc32_ieee(b_tl))
+    assert (try decode_vsr_checkpoint(b_tl)) == .Err(Error.WireTruncated)
+    // Decoder exact 20B payload entry (p_len == 0) succeeds!
+    let ok_zero_pay: Vec<u8> = encode_vsr_checkpoint(VsrCheckpoint {
+        replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+        op_num: 0, commit_num: 0, applied_op: 0, next_client_seq: 1, next_propose_ts: 0,
+        wal_seq: 0, wal_crc: 0u32, log: [],
+        payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: [] }],
+    })?
+    assert decode_vsr_checkpoint(ok_zero_pay)?.payloads.len() == 1
+
+    // 5. collect_log_payloads exact budget boundary & verify_log_attached_payloads conflict/hash checks
+    let ps: ClusterPayloadStore = ClusterPayloadStore.new()
+    let raw_a: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(1))?
+    let raw_b: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(2))?
+    let ha: u64 = cluster_payload_hash(raw_a)
+    let lea: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: ha }
+    let leb: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 2, view: 0, client_id: 1, request_num: 2, payload_hash: cluster_payload_hash(raw_b) }
+    ps.put_raw(1, 1, raw_a.clone())?
+    // StartView with wrong hash for matching (client_id, request_num) -> false
+    assert !verify_log_attached_payloads(ps, [lea], [AttachedPayload { client_id: 1, request_num: 1, payload: raw_b.clone() }])
+    // StartView with existing store conflict (hash matches log entry lea_b, but ps already holds raw_a for (1,1)) -> false
+    let lea_conflict: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: cluster_payload_hash(raw_b) }
+    assert !verify_log_attached_payloads(ps, [lea_conflict], [AttachedPayload { client_id: 1, request_num: 1, payload: raw_b.clone() }])
+    // StartView with two attached payloads for same (client_id, request_num) with differing bytes -> false
+    let ps_empty: ClusterPayloadStore = ClusterPayloadStore.new()
+    let le_dup: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 5, request_num: 5, payload_hash: ha }
+    let le_dup2: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 2, view: 0, client_id: 5, request_num: 5, payload_hash: cluster_payload_hash(raw_b) }
+    assert !verify_log_attached_payloads(ps_empty, [le_dup, le_dup2], [
+        AttachedPayload { client_id: 5, request_num: 5, payload: raw_a.clone() },
+        AttachedPayload { client_id: 5, request_num: 5, payload: raw_b.clone() },
+    ])
+    // collect_log_payloads exact budget boundary: overhead + 20 + len == PEER_MAX_BODY fits, +1 skipped!
+    let huge_budget: u64 = PEER_MAX_BODY - (128 + 2 * 40)
+    let fit_len: u64 = huge_budget - 20
+    let ps_big: ClusterPayloadStore = ClusterPayloadStore.new()
+    ps_big.put_raw(1, 1, Vec.filled(fit_len, 7u8))?
+    ps_big.put_raw(1, 2, Vec.filled(1, 8u8))?
+    let big_res: Vec<AttachedPayload> = collect_log_payloads(ps_big, 0, [lea, leb])
+    assert big_res.len() == 1 && big_res[0].payload.len() == fit_len
+    // Huge log whose overhead >= PEER_MAX_BODY returns empty cleanly
+    let huge_log: Vec<blood_vsr.LogEntry> = Vec.filled(105_000, lea)
+    assert collect_log_payloads(ps_big, 0, huge_log).is_empty()
+
+    // 6. Live tests: exact MAX_TRANSFER_TIMEOUT, exact stamped timestamps, cnode_set_peer_addrs mismatch,
+    //    peer seq==0 / session_id==0 / bad to_replica / corrupt peer frame / session change,
+    //    primary step-down via StartView failing pending write (ERR_NOT_PRIMARY:1), client disconnect purging pending op,
+    //    LiveClusterNode.open catch-up when applied_op < commit_num, WAL CRC mismatch, and poisoned step_once!
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+        defer tmp.close_quiet()
+
+        // A. Exact MAX_TRANSFER_TIMEOUT + exact stamped timestamps (1, 2, 3) + cnode_set_peer_addrs error + max_clients=1 + corrupt client frame + step-down pending fail!
+        {
+            let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/wc_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3, max_clients: 2, heartbeat_ms: 25, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+            })?
+            defer n0.close_quiet()
+            let n1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/wc_n1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 1, replica_count: 3, heartbeat_ms: 25, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+            })?
+            defer n1.close_quiet()
+
+            assert (try cnode_set_peer_addrs(mut n0, [std.sys.SocketAddr.localhost(1u16)])) is .Err(Error.InvalidArgs(_))
+            let addrs: Vec<std.sys.SocketAddr> = [
+                std.sys.SocketAddr.localhost(n0.peer_port()),
+                std.sys.SocketAddr.localhost(n1.peer_port()),
+                std.sys.SocketAddr.localhost(19995u16),
+            ]
+            cnode_set_peer_addrs(mut n0, addrs)?
+            cnode_set_peer_addrs(mut n1, addrs)?
+
+            let c0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c0)
+            std.sys.Net.set_nonblocking(c0, true) catch { e => fail Error.Io("$e") }
+            let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s0: AuthSession = AuthSession.new()
+
+            let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+            let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+            nb_send_client_req(c0, mut s0, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1, a2])?)?
+            let ra: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 500)?
+            assert ra.status == STATUS_OK
+            // Exact stamped timestamps: a1.timestamp == 1, a2.timestamp == 2!
+            let got_a1: blood_ledger.Account = cnode_get_account(n0, blood_ledger.U128.from_u64(1))? ?? fail Error.WireCorrupt
+            let got_a2: blood_ledger.Account = cnode_get_account(n0, blood_ledger.U128.from_u64(2))? ?? fail Error.WireCorrupt
+            assert got_a1.timestamp == 1 && got_a2.timestamp == 2
+
+            // Exact MAX_TRANSFER_TIMEOUT accepted!
+            let hold_max: blood_ledger.Transfer = blood_ledger.Transfer {
+                flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+                timeout: MAX_TRANSFER_TIMEOUT,
+                ..blood_ledger.Transfer.new(
+                    blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                    blood_ledger.U128.from_u64(100), 840u32, 1u16, 0,
+                )
+            }
+            nb_send_client_req(c0, mut s0, .None, OP_POST_TRANSFERS, encode_transfers_payload([hold_max])?)?
+            let rt: WireFrame = step_two_nodes_until_reply(mut n0, mut n1, c0, mut rx0, .None, 500)?
+            assert rt.status == STATUS_OK && decode_batch_errors(rt.payload)?.is_empty()
+
+            // Corrupt client frame closes connection cleanly (cnode_process_client_rx ClientFramePop.Corrupt)
+            {
+                let c_bad: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_bad)
+                std.sys.Net.send(c_bad, b"BADMAGIC12345678") catch { e => fail Error.Io("$e") }
+                for _ in 0..10 { n0.step_once(1_000_000)? }
+            }
+
+            // Peer RX rejection cases on n1: seq==0, session_id==0, bad to_replica, from_replica==replica_count, corrupt header, changed session_id!
+            let bad_peers: Vec<PeerEnvelope> = [
+                PeerEnvelope { from_replica: 0, to_replica: 1, seq: 0, session_id: 99, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] },
+                PeerEnvelope { from_replica: 0, to_replica: 1, seq: 1, session_id: 0, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] },
+                PeerEnvelope { from_replica: 0, to_replica: 2, seq: 1, session_id: 99, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] },
+                PeerEnvelope { from_replica: 3, to_replica: 1, seq: 1, session_id: 99, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] },
+            ]
+            for i in 0..bad_peers.len() {
+                let bp: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move bp)
+                test_nb_send_peer_frame(bp, bad_peers[i], .None)?
+                for _ in 0..8 { n1.step_once(1_000_000)? }
+            }
+            // Corrupt peer header & session_id change mid-connection
+            {
+                let cp: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move cp)
+                std.sys.Net.send(cp, b"NOT_TBPR_HEADER!") catch { e => fail Error.Io("$e") }
+                for _ in 0..8 { n1.step_once(1_000_000)? }
+            }
+            {
+                let sp: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move sp)
+                test_nb_send_peer_frame(sp, PeerEnvelope { from_replica: 0, to_replica: 1, seq: 1, session_id: 500, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] }, .None)?
+                for _ in 0..8 { n1.step_once(1_000_000)? }
+                test_nb_send_peer_frame(sp, PeerEnvelope { from_replica: 0, to_replica: 1, seq: 2, session_id: 501, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] }, .None)?
+                for _ in 0..8 { n1.step_once(1_000_000)? }
+            }
+        }
+
+        // B. Primary step-down with pending client write -> client gets ERR_NOT_PRIMARY:1 + client disconnect purge!
+        {
+            let p0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/stepdown_p0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3, heartbeat_ms: 50, view_change_timeout_ms: 500, write_timeout_ms: 500,
+            })?
+            defer p0.close_quiet()
+
+            // Submit write on isolated p0 (sits in pending_ops), then inject valid StartView(view=1) from replica 1!
+            let c_wait: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(p0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c_wait)
+            std.sys.Net.set_nonblocking(c_wait, true) catch { e => fail Error.Io("$e") }
+            let rxw: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sw: AuthSession = AuthSession.new()
+            let a9: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(9), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+            nb_send_client_req(c_wait, mut sw, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a9])?)?
+            for _ in 0..10 { p0.step_once(1_000_000)? }
+            assert p0.op_num() == 1 && p0.commit_num() == 0
+
+            let p_sv: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(p0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move p_sv)
+            test_nb_send_peer_frame(p_sv, PeerEnvelope {
+                from_replica: 1, to_replica: 0, seq: 1, session_id: 9001,
+                message: blood_vsr.VsrMessage.StartView { view: 1, op_num: 0, commit_num: 0, log: [] },
+                payloads: [],
+            }, .None)?
+            let got_sd: Option<WireFrame> = .None
+            for _ in 0..50 {
+                p0.step_once(2_000_000)?
+                got_sd = nb_try_recv_frame(c_wait, mut rxw, .None)?
+                if got_sd.is_some() { break }
+            }
+            let f_sd: WireFrame = got_sd ?? fail Error.WireTruncated
+            assert f_sd.status == STATUS_ERR && f_sd.payload == b"ERR_NOT_PRIMARY:1"
+        }
+
+        // C. LiveClusterNode.open catch-up when applied_op < commit_num AND WAL CRC mismatch fail-closed!
+        {
+            let catchup_wal: str = "${tmp.path()}/catchup.wal"
+            let a_cu: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(77), 840u32, 100u16, blood_ledger.AccountFlags.none(), 1)
+            let raw_cu: Vec<u8> = encode_cluster_op(ClusterOp.CreateAccounts([a_cu]))?
+            let le_cu: blood_vsr.LogEntry = blood_vsr.LogEntry {
+                op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: cluster_payload_hash(raw_cu),
+            }
+            write_vsr_checkpoint_atomic(catchup_wal, std.os.SyncMode.Ordered, VsrCheckpoint {
+                replica_count: 3, replica_id: 0, view: 0, normal_view: 0, status_tag: 0u8,
+                op_num: 1, commit_num: 1, applied_op: 0, next_client_seq: 2, next_propose_ts: 1,
+                wal_seq: 0, wal_crc: 0u32, log: [le_cu],
+                payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: raw_cu }],
+            })?
+            {
+                let n_cu: LiveClusterNode = LiveClusterNode.open(catchup_wal, std.os.SyncMode.Ordered, LiveClusterConfig {
+                    replica_id: 0, replica_count: 3,
+                })?
+                defer n_cu.close_quiet()
+                assert n_cu.applied_op() == 1
+                assert cnode_get_account(n_cu, blood_ledger.U128.from_u64(77))?.is_some()
+            }
+
+            // Corrupt wal_crc in .vsr while keeping wal_seq == 1 -> LiveClusterNode.open MUST fail ClusterDivergence!
+            let bad_crc_ckpt: VsrCheckpoint = read_vsr_checkpoint_if_present(catchup_wal)? ?? fail Error.WireCorrupt
+            write_vsr_checkpoint_atomic(catchup_wal, std.os.SyncMode.Ordered, VsrCheckpoint {
+                wal_crc: bad_crc_ckpt.wal_crc ^ 0xFFFFu32,
+                ..bad_crc_ckpt
+            })?
+            let bad_open: Result<LiveClusterNode, Error> = try LiveClusterNode.open(catchup_wal, std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3,
+            })
+            match move bad_open {
+                .Ok(bad_n) => { bad_n.close_quiet(); assert false }
+                .Err(Error.ClusterDivergence(_)) => {}
+                .Err(_) => { assert false }
+            }
+        }
+    }
+}
+
+/// Final Mutant-Crusher: `tx_queue_at_cap`, `reached_request_cap`, `is_valid_peer_route`,
+/// `check_peer_seq_and_session`, `PollServer` unbounded `max_requests_per_conn: 0` + 9 MiB RX cap overflow,
+/// and backup advancing ViewChange from view 1 -> view 2 when both primary 0 & primary 1 are offline!
+test "Final mutant-crusher: route/seq/cap pure helpers, 9 MiB RX cap overflow, unbounded reqs, and ViewChange v1->v2" {
+    // 1. tx_queue_at_cap & reached_request_cap exact boundaries
+    assert !tx_queue_at_cap(MAX_TX_QUEUE_BYTES - 1, 0, MAX_TX_QUEUE_BYTES)
+    assert tx_queue_at_cap(MAX_TX_QUEUE_BYTES, 0, MAX_TX_QUEUE_BYTES)
+    assert !tx_queue_at_cap(MAX_TX_QUEUE_BYTES + 10, 11, MAX_TX_QUEUE_BYTES)
+    assert tx_queue_at_cap(MAX_TX_QUEUE_BYTES + 10, 10, MAX_TX_QUEUE_BYTES)
+
+    assert !reached_request_cap(0, 0)
+    assert !reached_request_cap(5, 0)
+    assert !reached_request_cap(0, 1)
+    assert reached_request_cap(1, 1)
+    assert reached_request_cap(2, 1)
+
+    // 2. is_valid_peer_route & check_peer_seq_and_session exact boundaries
+    assert is_valid_peer_route(0, 1, 1, 3)
+    assert is_valid_peer_route(2, 1, 1, 3)
+    assert !is_valid_peer_route(1, 1, 1, 3)
+    assert !is_valid_peer_route(3, 1, 1, 3)
+    assert !is_valid_peer_route(0, 2, 1, 3)
+
+    let bf: Option<u64> = .None
+    let bs: u64 = 0
+    let ls: u64 = 0
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 10, 0)
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 0, 1)
+    assert check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 10, 1)
+    assert check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 10, 2)
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 10, 2)
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 10, 1)
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 2, 10, 3)
+    assert !check_peer_seq_and_session(mut bf, mut bs, mut ls, 0, 11, 3)
+
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+        defer tmp.close_quiet()
+
+        // 3. PollServer: unbounded max_requests_per_conn == 0 serves 2 requests cleanly, AND > 8 MiB RX flood closes socket!
+        {
+            let store: WalStore = WalStore.open("${tmp.path()}/rx_cap.wal", std.os.SyncMode.Ordered)?
+            defer store.close_quiet()
+            let srv: PollServer = PollServer.bind(0u16, PollServerConfig {
+                max_requests_per_conn: 0, idle_timeout_ms: 5_000,
+            })?
+            defer srv.close_quiet()
+
+            // Unbounded: 2 pings on 1 conn both succeed
+            {
+                let c_ok: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_ok)
+                std.sys.Net.set_nonblocking(c_ok, true) catch { e => fail Error.Io("$e") }
+                let s_ok: AuthSession = AuthSession.new()
+                let rx_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+                for _ in 0..2 {
+                    nb_send_client_req(c_ok, mut s_ok, .None, OP_PING, [])?
+                    let got: Option<WireFrame> = .None
+                    for _ in 0..100 {
+                        let _ = srv.step_once(mut store, 2_000_000)?
+                        got = nb_try_recv_frame(c_ok, mut rx_ok, .None)?
+                        if got.is_some() { break }
+                    }
+                    assert got.is_some()
+                }
+            }
+
+            // H2: > MAX_RX_BUFFER_BYTES unframed flood -> server closes offending client cleanly!
+            {
+                let c_flood: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_flood)
+                std.sys.Net.set_nonblocking(c_flood, true) catch { e => fail Error.Io("$e") }
+                // Send valid TGBL header claiming 4 MiB payload (so pop_next_client_frame waits for body) followed by > 8 MiB garbage!
+                let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+                hdr.push_bytes(WIRE_MAGIC)
+                hdr.push_byte(WIRE_VERSION)
+                hdr.push_byte(OP_PING)
+                hdr.push_byte(STATUS_OK)
+                hdr.push_byte(0u8)
+                hdr.push_u32_le(WIRE_MAX_PAYLOAD.to_u32())
+                let _ = try std.sys.Net.send(c_flood, hdr)
+                let junk: std.bytes.Bytes = std.bytes.Bytes.from_vec(Vec.filled(65_536, 0x41u8))
+                let sent_total: u64 = 0
+                for _ in 0..400 {
+                    if poll_server_active_clients(srv) == 0 {
+                        break
+                    }
+                    if sent_total < WIRE_MAX_PAYLOAD + 65_536 {
+                        if (try std.sys.Net.send_from(c_flood, junk, 0)) is .Ok(n) {
+                            sent_total += n
+                        }
+                    }
+                    let _ = srv.step_once(mut store, 1_000_000)?
+                }
+                assert poll_server_active_clients(srv) == 0
+            }
+        }
+
+        // 4. Backup node 2 isolated (primaries 0 & 1 offline) advances view 0 -> 1 -> 2 cleanly!
+        {
+            let n2: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/vc_v2.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 2, replica_count: 3, heartbeat_ms: 15, view_change_timeout_ms: 40, reconnect_backoff_ms: 10,
+            })?
+            defer n2.close_quiet()
+            let dl: u64 = std.sys.Clock.now() + 1_500_000_000
+            while n2.view() < 2 && std.sys.Clock.now() < dl {
+                n2.step_once(5_000_000)?
+            }
+            assert n2.view() == 2 && n2.status() == blood_vsr.ReplicaStatus.ViewChange
+        }
+    }
+}
+
+/// Precision Kill-Shot: kills remaining survivors in `server.blood` (`tcp_roundtrip_auth`,
+/// `recv_auth_wire_frame`, `OP_CLUSTER_STATUS` non-empty payload), `storage.blood` (poisoned
+/// `has_open_pending` & `expire_pending_if_active`), and `cluster_net.blood` (`is_valid_prepare_entry`,
+/// `Prepare` >1 attached payload, empty-store `verify_log_attached_payloads`, `cnode_client_count`,
+/// `cnode_peer_in_count`, exact stamped transfer ts, `ViewChange` read rejection, `cnode_remove_client`
+/// pending purge, primary-alive `cnode_fail_pending_not_primary`, trickle client eviction, and poisoned node).
+test "Precision kill-shot: server auth client, storage poison, and cluster_net edge assertions" {
+    // 1. Pure helpers: is_valid_prepare_entry, Prepare > 1 attached payload, empty-store hash mismatch
+    let e_ok: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 2, client_id: 1, request_num: 1, payload_hash: 1 }
+    assert is_valid_prepare_entry(2, 1, e_ok)
+    assert !is_valid_prepare_entry(2, 0, blood_vsr.LogEntry { op: 0, ..e_ok })
+    assert !is_valid_prepare_entry(2, 2, e_ok)
+    assert !is_valid_prepare_entry(1, 1, e_ok)
+
+    let ps_empty: ClusterPayloadStore = ClusterPayloadStore.new()
+    let raw_a: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(1))?
+    let raw_b: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(2))?
+    let lea: blood_vsr.LogEntry = blood_vsr.LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: cluster_payload_hash(raw_a) }
+    assert !verify_log_attached_payloads(ps_empty, [lea], [AttachedPayload { client_id: 1, request_num: 1, payload: raw_b }])
+    assert !verify_peer_envelope_before_mutate(ps_empty, PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: lea },
+        payloads: [
+            AttachedPayload { client_id: 1, request_num: 1, payload: raw_a.clone() },
+            AttachedPayload { client_id: 1, request_num: 1, payload: raw_a },
+        ],
+    })
+
+    // 2. server.blood:114 (OP_CLUSTER_STATUS non-empty payload -> WireCorrupt) & storage.blood:128,372 (poisoned)
+    provide { std.sys.MemFs } {
+        let store: WalStore = WalStore.open("/ks_storage.wal", std.os.SyncMode.Stable)?
+        defer store.close_quiet()
+        assert (try handle_wire_request(mut store, WireFrame { op: OP_CLUSTER_STATUS, status: STATUS_OK, payload: b"x" })) == .Err(Error.WireCorrupt)
+        wal_store_mark_poisoned(mut store)
+        assert (try store.has_open_pending()) == .Err(Error.StorePoisoned)
+        assert (try store.expire_pending_if_active(1)) == .Err(Error.StorePoisoned)
+    }
+
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+        defer tmp.close_quiet()
+        let key: [u8; 32] = parse_auth_key_hex("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")?
+
+        // 3. server.blood: tcp_roundtrip_auth & recv_auth_wire_frame (valid, RemoteError, wrong op -> WireCorrupt, clean EOF -> .None)
+        {
+            let l_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move l_fd)
+            let lport: u16 = std.sys.Net.local_port(l_fd) catch { e => fail Error.Io("$e") }
+
+            let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move cli)
+            let srv_conn: std.os.Fd = std.sys.Net.accept(l_fd) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move srv_conn)
+
+            // Pre-queue 3 server replies on loopback kernel buffer: (1) valid PONG, (2) STATUS_ERR, (3) mismatched op!
+            send_auth_wire_frame(srv_conn, OP_PING, STATUS_OK, AUTH_DIR_SERVER_TO_CLIENT, 1, b"PONG", key)?
+            send_auth_wire_frame(srv_conn, OP_PING, STATUS_ERR, AUTH_DIR_SERVER_TO_CLIENT, 2, b"ERR_TEST", key)?
+            send_auth_wire_frame(srv_conn, OP_CLUSTER_STATUS, STATUS_OK, AUTH_DIR_SERVER_TO_CLIENT, 3, b"WRONG", key)?
+
+            let sess: AuthSession = AuthSession.new()
+            let r1: WireFrame = tcp_roundtrip_auth(cli, mut sess, key, OP_PING, [])?
+            assert r1.op == OP_PING && r1.payload == b"PONG"
+            assert (try tcp_roundtrip_auth(cli, mut sess, key, OP_PING, [])) == .Err(Error.RemoteError("ERR_TEST"))
+            assert (try tcp_roundtrip_auth(cli, mut sess, key, OP_PING, [])) == .Err(Error.WireCorrupt)
+
+            // Close srv_conn -> recv_auth_wire_frame sees clean EOF (.None)
+            let srv_eof: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move srv_eof)
+            let acc_eof: std.os.Fd = std.sys.Net.accept(l_fd) catch { e => fail Error.Io("$e") }
+            std.sys.Net.close_quiet(move acc_eof)
+            assert recv_auth_wire_frame(srv_eof, AUTH_DIR_SERVER_TO_CLIENT, key)?.is_none()
+        }
+
+        // 4. cluster_net.blood: exact stamped transfer ts, corrupt client/peer closing counts, ViewChange lookup rejection,
+        //    cnode_remove_client pending purge, primary-alive cnode_fail_pending_not_primary, trickle client eviction, and poisoned step_once!
+        {
+            let n0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/ks_n0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3, idle_timeout_ms: 500, frame_timeout_ms: 40, write_timeout_ms: 160, heartbeat_ms: 25, view_change_timeout_ms: 300,
+            })?
+            defer n0.close_quiet()
+            let n1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/ks_n1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 1, replica_count: 3, heartbeat_ms: 15, view_change_timeout_ms: 40,
+            })?
+            defer n1.close_quiet()
+
+            // A. Corrupt client frame -> cnode_client_count(n0) drops to 0!
+            {
+                let c_bad: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_bad)
+                std.sys.Net.send(c_bad, b"BADMAGIC12345678") catch { e => fail Error.Io("$e") }
+                for _ in 0..10 { n0.step_once(1_000_000)? }
+                assert cnode_client_count(n0) == 0
+            }
+
+            // B. Corrupt peer frames (bad header, bad CRC, bad route, bad payload) -> cnode_peer_in_count(n0) == 0!
+            {
+                let p_hdr: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move p_hdr)
+                std.sys.Net.send(p_hdr, b"BAD_PEER_HDR!!!!") catch { e => fail Error.Io("$e") }
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+                assert cnode_peer_in_count(n0) == 0
+            }
+            {
+                let p_crc: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move p_crc)
+                let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+                encode_peer_envelope(PeerEnvelope { from_replica: 1, to_replica: 0, seq: 1, session_id: 1, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] }, .None, mut frame)?
+                let cs: [u8] = frame.slice_mut(frame.len() - 1, frame.len())
+                cs[0] = cs[0] ^ 0xFFu8
+                std.sys.Net.send(p_crc, frame) catch { e => fail Error.Io("$e") }
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+                assert cnode_peer_in_count(n0) == 0
+            }
+            {
+                let p_rt: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move p_rt)
+                test_nb_send_peer_frame(p_rt, PeerEnvelope { from_replica: 0, to_replica: 0, seq: 1, session_id: 1, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [] }, .None)?
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+                assert cnode_peer_in_count(n0) == 0
+            }
+            {
+                let p_bp: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move p_bp)
+                test_nb_send_peer_frame(p_bp, PeerEnvelope { from_replica: 1, to_replica: 0, seq: 1, session_id: 1, message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 }, payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: b"x" }] }, .None)?
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+                assert cnode_peer_in_count(n0) == 0
+            }
+
+            // C. Two clients submit writes to isolated primary n0; c_drop disconnects (purging ONLY its pending op);
+            //    benign peer frame triggers cnode_fail_pending_not_primary while n0 IS primary (c_keep MUST NOT get ERR_NOT_PRIMARY!);
+            //    after write_timeout_ms (60ms), c_keep receives ERR_CLUSTER_TIMEOUT!
+            {
+                let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+                let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+                let c_keep: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_keep)
+                std.sys.Net.set_nonblocking(c_keep, true) catch { e => fail Error.Io("$e") }
+                let rxk: std.bytes.Bytes = std.bytes.Bytes.new()
+                let sk: AuthSession = AuthSession.new()
+                nb_send_client_req(c_keep, mut sk, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1])?)?
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+
+                {
+                    let c_drop: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+                    defer std.sys.Net.close_quiet(move c_drop)
+                    std.sys.Net.set_nonblocking(c_drop, true) catch { e => fail Error.Io("$e") }
+                    let sd: AuthSession = AuthSession.new()
+                    nb_send_client_req(c_drop, mut sd, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a2])?)?
+                    for _ in 0..8 { n0.step_once(1_000_000)? }
+                }
+                for _ in 0..8 { n0.step_once(1_000_000)? }
+
+                // Send benign RequestPrepare from peer 1 while n0 is still primary -> c_keep MUST NOT get ERR_NOT_PRIMARY!
+                {
+                    let p_ok: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.peer_port()), .None) catch { e => fail Error.Io("$e") }
+                    defer std.sys.Net.close_quiet(move p_ok)
+                    test_nb_send_peer_frame(p_ok, PeerEnvelope { from_replica: 1, to_replica: 0, seq: 1, session_id: 77, message: blood_vsr.VsrMessage.RequestPrepare { view: 0, op: 99 }, payloads: [] }, .None)?
+                    for _ in 0..5 { n0.step_once(1_000_000)? }
+                }
+                assert nb_try_recv_frame(c_keep, mut rxk, .None)?.is_none()
+
+                let dl: u64 = std.sys.Clock.now() + 1_000_000_000
+                let got_k: Option<WireFrame> = .None
+                while got_k.is_none() && std.sys.Clock.now() < dl {
+                    n0.step_once(5_000_000)?
+                    got_k = nb_try_recv_frame(c_keep, mut rxk, .None)?
+                }
+                let fk: WireFrame = got_k ?? fail Error.WireTruncated
+                assert fk.status == STATUS_ERR && fk.payload == b"ERR_CLUSTER_TIMEOUT"
+            }
+
+            // D. Trickle slowloris client on LiveClusterNode (1B every 10ms < idle=500ms, > frame=40ms) -> evicted!
+            {
+                let c_tr: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_tr)
+                std.sys.Net.set_nonblocking(c_tr, true) catch { e => fail Error.Io("$e") }
+                let dl: u64 = std.sys.Clock.now() + 1_000_000_000
+                let last_b: u64 = 0
+                let accepted: bool = false
+                while std.sys.Clock.now() < dl {
+                    let now: u64 = std.sys.Clock.now()
+                    if now >= last_b + 10_000_000 {
+                        let _ = try std.sys.Net.send(c_tr, b"T")
+                        last_b = now
+                    }
+                    n0.step_once(5_000_000)?
+                    if cnode_client_count(n0) > 0 { accepted = true }
+                    if accepted && cnode_client_count(n0) == 0 { break }
+                }
+                assert accepted && cnode_client_count(n0) == 0
+            }
+
+            // E. M4: ViewChange node n1 rejects OP_LOOKUP_ACCOUNT with ERR_CLUSTER_CONSENSUS (even with applied_op == commit_num)!
+            {
+                let dl: u64 = std.sys.Clock.now() + 1_000_000_000
+                while n1.status() == blood_vsr.ReplicaStatus.Normal && std.sys.Clock.now() < dl {
+                    n1.step_once(5_000_000)?
+                }
+                assert n1.status() == blood_vsr.ReplicaStatus.ViewChange
+                let c_vc: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.client_port()), .None) catch { e => fail Error.Io("$e") }
+                defer std.sys.Net.close_quiet(move c_vc)
+                std.sys.Net.set_nonblocking(c_vc, true) catch { e => fail Error.Io("$e") }
+                let rxv: std.bytes.Bytes = std.bytes.Bytes.new()
+                let sv: AuthSession = AuthSession.new()
+                let id1: std.bytes.Bytes = std.bytes.Bytes.new()
+                blood_ledger.U128.write_le_into(blood_ledger.U128.from_u64(1), mut id1)
+                nb_send_client_req(c_vc, mut sv, .None, OP_LOOKUP_ACCOUNT, id1)?
+                let got_v: Option<WireFrame> = .None
+                for _ in 0..100 {
+                    n1.step_once(2_000_000)?
+                    got_v = nb_try_recv_frame(c_vc, mut rxv, .None)?
+                    if got_v.is_some() { break }
+                }
+                let fv: WireFrame = got_v ?? fail Error.WireTruncated
+                assert fv.status == STATUS_ERR && fv.payload == b"ERR_CLUSTER_CONSENSUS"
+            }
+
+            // F. Poisoned LiveClusterNode fails step_once immediately with StorePoisoned!
+            cnode_mark_poisoned(mut n0)
+            assert (try n0.step_once(1_000_000)) == .Err(Error.StorePoisoned)
+        }
+
+        // G. Exact stamped transfer timestamp check (a1=1, a2=2 -> tx=3)!
+        {
+            let p0: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/ts_p0.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 0, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+            })?
+            defer p0.close_quiet()
+            let p1: LiveClusterNode = LiveClusterNode.open("${tmp.path()}/ts_p1.wal", std.os.SyncMode.Ordered, LiveClusterConfig {
+                replica_id: 1, replica_count: 3, heartbeat_ms: 20, view_change_timeout_ms: 300, reconnect_backoff_ms: 10,
+            })?
+            defer p1.close_quiet()
+            let addrs: Vec<std.sys.SocketAddr> = [
+                std.sys.SocketAddr.localhost(p0.peer_port()),
+                std.sys.SocketAddr.localhost(p1.peer_port()),
+                std.sys.SocketAddr.localhost(19994u16),
+            ]
+            cnode_set_peer_addrs(mut p0, addrs)?
+            cnode_set_peer_addrs(mut p1, addrs)?
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(p0.client_port()), .None) catch { e => fail Error.Io("$e") }
+            defer std.sys.Net.close_quiet(move c)
+            std.sys.Net.set_nonblocking(c, true) catch { e => fail Error.Io("$e") }
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: AuthSession = AuthSession.new()
+            let a1: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0)
+            let a2: blood_ledger.Account = blood_ledger.Account.new(blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0)
+            nb_send_client_req(c, mut s, .None, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1, a2])?)?
+            let _ = step_two_nodes_until_reply(mut p0, mut p1, c, mut rx, .None, 400)?
+            let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128.from_u64(50), 840u32, 1u16, 0,
+            )
+            nb_send_client_req(c, mut s, .None, OP_POST_TRANSFERS, encode_transfers_payload([tx])?)?
+            let _ = step_two_nodes_until_reply(mut p0, mut p1, c, mut rx, .None, 400)?
+            assert cnode_last_timestamp(p0)? == 3
+        }
+    }
+}

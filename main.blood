@@ -2,50 +2,99 @@ namespace tigerblood
 
 priv fn print_usage() needs { std.sys.Stdio } fails { Error } {
     let usage: str = """
-tigerblood v0.2.0 — TigerBeetle-inspired accounting server, VSR cluster & VOPR fault simulator in Blood
+tigerblood 0.3.0 — TigerBeetle-inspired accounting server, live TCP VSR cluster & VOPR fault simulator in Blood
 Usage:
   tigerblood version                                        Print version
   tigerblood sim [--seed N] [--ops N]                       Run single-node WAL VOPR crash/network fault simulator
   tigerblood cluster-vopr [--seeds N] [--ticks T] [--nodes 3|5]
                                                             Run multi-node VSR + Ledger VOPR fault simulator
-  tigerblood start [--data PATH] [--port N]                 Start single-node durable WAL TCP ledger server
-  tigerblood ping [--port N]                                Ping a running tigerblood TCP server
-  tigerblood smoke [--port N]                               Run an end-to-end client smoke batch against a live server
+  tigerblood start [--data PATH] [--port N] [--auth-key HEX64] [--idle-ms MS]
+                                                            Start concurrent non-blocking Poll TCP ledger server
+  tigerblood cluster-node --id N --peers HOST:PORT,... --client-port N --data PATH [--auth-key HEX64] [--idle-ms MS] [--heartbeat-ms MS] [--view-change-ms MS]
+                                                            Start live multi-node VSR TCP cluster replica
+  tigerblood cluster-status [--port N] [--auth-key HEX64]   Query live node/cluster status (OP_CLUSTER_STATUS)
+  tigerblood ping [--port N] [--auth-key HEX64]             Ping a running tigerblood TCP server
+  tigerblood smoke [--port N] [--auth-key HEX64]            Run an end-to-end client smoke batch against a live server
 """
     std.sys.Stdio.write_out(usage) catch { e => fail Error.Io("$e") }
 }
 
 priv fn parse_u16_port(raw: str) -> u16 fails { Error } {
-    let p: u64 = std.num.parse_u64(raw) catch { _ => fail Error.InvalidArgs("invalid --port") }
+    let p: u64 = std.num.parse_u64(raw) catch { _ => fail Error.InvalidArgs("invalid port") }
     if p == 0 || p > 65_535 {
         fail Error.InvalidArgs("port out of range (1..65535)")
     }
     p.to_u16()
 }
 
-priv fn parse_port_only_args(args: Vec<str>, default_port: u16) -> u16 fails { Error } {
+@derive(Copy, Eq)
+priv struct ClientCliArgs {
+    port: u16
+    auth_key: Option<[u8; 32]>
+}
+
+/// Resolves the 32-byte auth key from explicit `--auth-key` CLI flag or `TIGERBLOOD_AUTH_KEY` env var.
+priv fn resolve_auth_key(flag_key: Option<[u8; 32]>) -> Option<[u8; 32]> needs { std.sys.Env } fails { Error } {
+    if flag_key is .Some(k) {
+        return .Some(k)
+    }
+    if std.sys.Env.var("TIGERBLOOD_AUTH_KEY") is .Some(env_hex) {
+        if !env_hex.is_empty() {
+            return .Some(parse_auth_key_hex(env_hex)?)
+        }
+    }
+    .None
+}
+
+priv fn validate_cli_timeout_ms(val: u64, flag: str) fails { Error } {
+    if val > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("$flag exceeds maximum allowed timeout ($MAX_TIMEOUT_MS ms)")
+    }
+}
+
+priv fn parse_client_cli_args(args: Vec<str>, default_port: u16) -> ClientCliArgs needs { std.sys.Env } fails { Error } {
     let port: u16 = default_port
+    let auth_key: Option<[u8; 32]> = .None
     let i: u64 = 1
     while i < args.len() {
         if args[i] == "--port" {
             if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --port") }
             port = parse_u16_port(args[i + 1])?
             i += 2
+        } else if args[i] == "--auth-key" {
+            if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --auth-key") }
+            auth_key = .Some(parse_auth_key_hex(args[i + 1])?)
+            i += 2
         } else {
             fail Error.InvalidArgs("unknown flag: ${args[i]}")
         }
     }
-    port
+    ClientCliArgs { port, auth_key: resolve_auth_key(auth_key)? }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Error } {
+priv fn client_roundtrip_auto(
+    fd: std.os.Fd,
+    mut session: AuthSession,
+    auth_key: Option<[u8; 32]>,
+    op: u8,
+    payload: Vec<u8>,
+) -> WireFrame needs { std.sys.Net } fails { Error } {
+    match auth_key {
+        .None => tcp_roundtrip(fd, op, payload)?
+        .Some(key) => tcp_roundtrip_auth(fd, mut session, key, op, payload)?
+    }
+}
+
+priv fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Error } {
     if args.is_empty() {
         print_usage()?
         return 0u8
     }
     let cmd: str = args[0]
     if cmd == "version" {
-        std.sys.Stdio.write_out("tigerblood v0.2.0\n") catch { e => fail Error.Io("$e") }
+        std.sys.Stdio.write_out("tigerblood 0.3.0\n") catch { e => fail Error.Io("$e") }
         return 0u8
     }
     if cmd == "cluster-vopr" {
@@ -136,6 +185,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
     if cmd == "start" {
         let data_path: str = "./tigerblood.wal"
         let port: u16 = 3000u16
+        let idle_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+        let auth_key: Option<[u8; 32]> = .None
+        let blocking: bool = false
         let i: u64 = 1
         while i < args.len() {
             if args[i] == "--data" {
@@ -147,9 +199,25 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
                 if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --port") }
                 port = parse_u16_port(args[i + 1])?
                 i += 2
+            } else if args[i] == "--idle-ms" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --idle-ms") }
+                idle_ms = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --idle-ms") }
+                i += 2
+            } else if args[i] == "--auth-key" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --auth-key") }
+                auth_key = .Some(parse_auth_key_hex(args[i + 1])?)
+                i += 2
+            } else if args[i] == "--blocking" {
+                blocking = true
+                i += 1
             } else {
                 fail Error.InvalidArgs("unknown flag for start: ${args[i]}")
             }
+        }
+        validate_cli_timeout_ms(idle_ms, "--idle-ms")?
+        auth_key = resolve_auth_key(auth_key)?
+        if blocking && auth_key.is_some() {
+            fail Error.InvalidArgs("--auth-key requires the default non-blocking Poll server (omit --blocking)")
         }
         let store: WalStore = WalStore.open(data_path, std.os.SyncMode.Stable)?
         let rec: RecoveryStats = store.recovery()
@@ -157,21 +225,131 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
             .Ok(n) => n
             .Err(e) => { store.close_quiet(); fail e }
         }
-        let banner: str = "tigerblood listening on 127.0.0.1:$port (wal=${store.path()}, accounts=$accts, replayed=${rec.records_replayed} records, torn_tail_healed=${rec.truncated_torn_tail})\n"
-        let run_res: Result<u64, Error> = try run_tcp_server_with_banner(mut store, port, 0, banner)
+        let auth_label: str = if auth_key.is_some() { "tgb2-hmac" } else { "tgbl-open" }
+        let mode_label: str = if blocking { "blocking" } else { "poll" }
+        let banner: str = "tigerblood 0.3.0 listening on 127.0.0.1:$port ($mode_label, auth=$auth_label, idle_ms=$idle_ms, wal=${store.path()}, accounts=$accts, replayed=${rec.records_replayed}, torn_tail_healed=${rec.truncated_torn_tail})\n"
+        let run_res: Result<u64, Error> = if blocking {
+            try run_tcp_server_with_banner(mut store, port, 0, banner)
+        } else {
+            let cfg: PollServerConfig = PollServerConfig {
+                idle_timeout_ms: idle_ms,
+                auth_key,
+            }
+            try run_poll_tcp_server_with_banner(mut store, port, cfg, 0, banner)
+        }
         store.close_quiet()
         match run_res {
             .Ok(_) => return 0u8
             .Err(e) => fail e
         }
     }
-    if cmd == "ping" {
-        let port: u16 = parse_port_only_args(args, 3000u16)?
-        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+    if cmd == "cluster-node" {
+        let maybe_id: Option<u64> = .None
+        let maybe_peers: Option<str> = .None
+        let maybe_client_port: Option<u16> = .None
+        let maybe_data: Option<str> = .None
+        let auth_key: Option<[u8; 32]> = .None
+        let idle_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+        let heartbeat_ms: u64 = DEFAULT_HEARTBEAT_MS
+        let vc_ms: u64 = DEFAULT_VIEW_CHANGE_TIMEOUT_MS
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--id" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --id") }
+                let id_val: u64 = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --id") }
+                maybe_id = .Some(id_val)
+                i += 2
+            } else if args[i] == "--peers" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --peers") }
+                maybe_peers = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--client-port" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --client-port") }
+                maybe_client_port = .Some(parse_u16_port(args[i + 1])?)
+                i += 2
+            } else if args[i] == "--data" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --data") }
+                if args[i + 1].starts_with("--") { fail Error.InvalidArgs("invalid --data path starting with --") }
+                maybe_data = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--auth-key" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --auth-key") }
+                auth_key = .Some(parse_auth_key_hex(args[i + 1])?)
+                i += 2
+            } else if args[i] == "--idle-ms" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --idle-ms") }
+                idle_ms = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --idle-ms") }
+                i += 2
+            } else if args[i] == "--heartbeat-ms" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --heartbeat-ms") }
+                heartbeat_ms = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --heartbeat-ms") }
+                i += 2
+            } else if args[i] == "--view-change-ms" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --view-change-ms") }
+                vc_ms = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --view-change-ms") }
+                i += 2
+            } else {
+                fail Error.InvalidArgs("unknown flag for cluster-node: ${args[i]}")
+            }
+        }
+        validate_cli_timeout_ms(idle_ms, "--idle-ms")?
+        validate_cli_timeout_ms(heartbeat_ms, "--heartbeat-ms")?
+        validate_cli_timeout_ms(vc_ms, "--view-change-ms")?
+        if heartbeat_ms < 1 {
+            fail Error.InvalidArgs("--heartbeat-ms must be >= 1")
+        }
+        if vc_ms <= heartbeat_ms {
+            fail Error.InvalidArgs("--view-change-ms must be greater than --heartbeat-ms")
+        }
+        auth_key = resolve_auth_key(auth_key)?
+        let replica_id: u64 = maybe_id ?? fail Error.InvalidArgs("cluster-node requires --id")
+        let peers_raw: str = maybe_peers ?? fail Error.InvalidArgs("cluster-node requires --peers")
+        let client_port: u16 = maybe_client_port ?? fail Error.InvalidArgs("cluster-node requires --client-port")
+        let data_path: str = maybe_data ?? fail Error.InvalidArgs("cluster-node requires --data")
+        let peer_addrs: Vec<std.sys.SocketAddr> = parse_peer_addrs(peers_raw)?
+        if replica_id >= peer_addrs.len() {
+            fail Error.InvalidArgs("--id must be less than peer count")
+        }
+        let self_peer_port: u16 = socket_addr_port(peer_addrs[replica_id])
+        if client_port == self_peer_port {
+            fail Error.InvalidArgs("--client-port cannot equal this replica's peer port")
+        }
+        let cfg: LiveClusterConfig = LiveClusterConfig {
+            replica_id,
+            replica_count: peer_addrs.len(),
+            client_port,
+            peer_port: self_peer_port,
+            peer_addrs,
+            auth_key,
+            idle_timeout_ms: idle_ms,
+            heartbeat_ms,
+            view_change_timeout_ms: vc_ms,
+        }
+        run_live_cluster_node_with_banner(data_path, cfg, "tigerblood 0.3.0 cluster-node")?
+        return 0u8
+    }
+    if cmd == "cluster-status" {
+        let cli: ClientCliArgs = parse_client_cli_args(args, 3000u16)?
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(cli.port), .None) catch {
             e => fail Error.Io("$e")
         }
         defer std.sys.Net.close_quiet(move fd)
-        let reply: WireFrame = tcp_roundtrip(fd, OP_PING, [])?
+        let sess: AuthSession = AuthSession.new()
+        let reply: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_CLUSTER_STATUS, [])?
+        let st: ClusterStatusReply = decode_cluster_status(reply.payload)?
+        let st_name: str = status_tag_name(st.status_tag)
+        let line: str = "tigerblood cluster-status replica=${st.replica_id} view=${st.view} status=$st_name op=${st.op_num} commit=${st.commit_num} applied=${st.applied_op} accounts=${st.account_count} primary=${st.primary_id}\n"
+        std.sys.Stdio.write_out(line) catch { e => fail Error.Io("$e") }
+        return 0u8
+    }
+    if cmd == "ping" {
+        let cli: ClientCliArgs = parse_client_cli_args(args, 3000u16)?
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(cli.port), .None) catch {
+            e => fail Error.Io("$e")
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let sess: AuthSession = AuthSession.new()
+        let reply: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_PING, [])?
         let txt: str = std.text.from_utf8(reply.payload) catch { e => fail Error.Io("$e") }
         if txt != "PONG" {
             fail Error.WireCorrupt
@@ -180,12 +358,12 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
         return 0u8
     }
     if cmd == "smoke" {
-        let port: u16 = parse_port_only_args(args, 3000u16)?
-        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        let cli: ClientCliArgs = parse_client_cli_args(args, 3000u16)?
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(cli.port), .None) catch {
             e => fail Error.Io("$e")
         }
         defer std.sys.Net.close_quiet(move fd)
-        // Clients pass timestamp=0; server assigns canonical monotonic timestamps.
+        let sess: AuthSession = AuthSession.new()
         let a1: blood_ledger.Account = blood_ledger.Account.new(
             blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0
         )
@@ -196,7 +374,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
             blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
             0,
         )
-        let r_accts: WireFrame = tcp_roundtrip(fd, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1, a2])?)?
+        let r_accts: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_CREATE_ACCOUNTS, encode_accounts_payload([a1, a2])?)?
         let acct_errs: Vec<WireBatchError> = decode_batch_errors(r_accts.payload)?
         if !acct_errs.is_empty() {
             std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: create_accounts returned ${acct_errs.len()} error(s)")
@@ -212,7 +390,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
             1u16,
             0,
         )
-        let r_txs: WireFrame = tcp_roundtrip(fd, OP_POST_TRANSFERS, encode_transfers_payload([tx])?)?
+        let r_txs: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_POST_TRANSFERS, encode_transfers_payload([tx])?)?
         let tx_errs: Vec<WireBatchError> = decode_batch_errors(r_txs.payload)?
         if !tx_errs.is_empty() {
             std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: post_transfers returned ${tx_errs.len()} error(s)")
@@ -221,9 +399,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
 
         let id_buf: std.bytes.Bytes = std.bytes.Bytes.new()
         blood_ledger.U128.write_le_into(blood_ledger.U128.from_u64(2), mut id_buf)
-        let lookup_reply: WireFrame = tcp_roundtrip(fd, OP_LOOKUP_ACCOUNT, std.bytes.Bytes.into_vec(move id_buf))?
+        let lookup_reply: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_LOOKUP_ACCOUNT, std.bytes.Bytes.into_vec(move id_buf))?
         let acct: Option<blood_ledger.Account> = decode_account_reply(lookup_reply.payload)?
-        let inv_reply: WireFrame = tcp_roundtrip(fd, OP_VERIFY_INVARIANTS, [])?
+        let inv_reply: WireFrame = client_roundtrip_auto(fd, mut sess, cli.auth_key, OP_VERIFY_INVARIANTS, [])?
         if inv_reply.payload.len() != 8 || wire_load_u64_le(inv_reply.payload, 0) < 1 {
             std.sys.Stdio.eprintln("tigerblood smoke [FAIL]: verify_invariants failed")
             return 1u8
@@ -249,7 +427,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
     1u8
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let args: Vec<str> = std.os.args()
     try {
         run_cli(args)?

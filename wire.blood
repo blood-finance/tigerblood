@@ -14,9 +14,102 @@ pub const OP_POST_TRANSFERS: u8 = 3
 pub const OP_LOOKUP_ACCOUNT: u8 = 4
 pub const OP_VERIFY_INVARIANTS: u8 = 5
 pub const OP_EXPIRE_PENDING: u8 = 6
+pub const OP_CLUSTER_STATUS: u8 = 7
 
 pub const STATUS_OK: u8 = 0
 pub const STATUS_ERR: u8 = 1
+
+/// Authenticated Wire Protocol v2 magic: "TGB2".
+/// Layout: `[magic: 4B][version: 1B = 2][op: 1B][status: 1B][direction: 1B][seq: u64 LE][payload_len: u32 LE][payload: N][hmac_sha256: 32B]`.
+///
+/// Security model & deployment scope:
+/// `TGB2` uses a static 256-bit pre-shared key (PSK) with constant-time HMAC-SHA256 verification,
+/// domain-separated direction tags (`TGB2-C2S-v2` / `TGB2-S2C-v2` / `TGB2-P2P-v2`), and strictly
+/// monotonic per-connection `seq` anti-replay. It does NOT perform an ephemeral forward-secret
+/// handshake or encrypt payloads; deploy only over localhost, a private VPC, WireGuard, or an
+/// mTLS tunnel when confidentiality or cross-connection forward secrecy is required.
+pub const WIRE2_MAGIC: [u8; 4] = b"TGB2"
+pub const WIRE2_VERSION: u8 = 2
+pub const WIRE2_HEADER_LEN: u64 = 20
+pub const WIRE2_TAG_LEN: u64 = 32
+pub const AUTH_KEY_LEN: u64 = 32
+
+/// Domain-separation direction tags for `TGB2` authenticated framing.
+pub const AUTH_DIR_CLIENT_TO_SERVER: u8 = 1
+pub const AUTH_DIR_SERVER_TO_CLIENT: u8 = 2
+pub const AUTH_DIR_PEER_TO_PEER: u8 = 3
+
+/// Fixed binary length of `OP_CLUSTER_STATUS` reply payload (64 bytes).
+pub const CLUSTER_STATUS_PAYLOAD_LEN: u64 = 64
+
+/// Decoded TigerBlood authenticated `TGB2` wire envelope (pure `caps`-free codec).
+@derive(Eq, Show)
+pub struct AuthWireFrame {
+    pub op: u8
+    pub status: u8
+    pub direction: u8
+    pub seq: u64
+    pub payload: Vec<u8>
+}
+
+/// Per-connection anti-replay monotonic sequence tracker for `TGB2` sessions.
+@derive(Copy, Eq, Show)
+pub struct AuthSession {
+    pub last_recv_seq: u64
+    pub next_send_seq: u64
+}
+
+pub fn AuthSession.new() -> AuthSession {
+    AuthSession { last_recv_seq: 0, next_send_seq: 1 }
+}
+
+/// Enforces strictly monotonic incoming `seq > last_recv_seq` (fails `Error.AuthFailed` on replay/zero/regression).
+pub fn AuthSession.check_recv_seq(mut s: AuthSession, seq: u64) fails { Error } {
+    if seq <= s.last_recv_seq {
+        fail Error.AuthFailed
+    }
+    s.last_recv_seq = seq
+}
+
+/// Allocates the next strictly monotonic outbound sequence number.
+pub fn AuthSession.take_send_seq(mut s: AuthSession) -> u64 fails { Error } {
+    if s.next_send_seq == 0 {
+        fail Error.AuthFailed
+    }
+    let cur: u64 = s.next_send_seq
+    s.next_send_seq = if cur == std.u64.MAX { 0 } else { cur + 1 }
+    cur
+}
+
+/// Canonical binary payload for `OP_CLUSTER_STATUS` (`op = 7`).
+@derive(Copy, Eq, Show)
+pub struct ClusterStatusReply {
+    pub replica_id: u64
+    pub view: u64
+    pub status_tag: u8
+    pub op_num: u64
+    pub commit_num: u64
+    pub applied_op: u64
+    pub account_count: u64
+    pub primary_id: u64
+}
+
+/// Stable wire status tag for `blood_vsr.ReplicaStatus`.
+pub fn replica_status_to_tag(s: blood_vsr.ReplicaStatus) -> u8 {
+    match s {
+        blood_vsr.ReplicaStatus.Normal => 0u8
+        blood_vsr.ReplicaStatus.ViewChange => 1u8
+        blood_vsr.ReplicaStatus.Recovering => 2u8
+    }
+}
+
+/// Human-readable label for a wire `status_tag`.
+pub fn status_tag_name(tag: u8) -> str {
+    if tag == 0u8 { return "Normal" }
+    if tag == 1u8 { return "ViewChange" }
+    if tag == 2u8 { return "Recovering" }
+    "Unknown"
+}
 
 /// Decoded TigerBlood wire envelope (pure `caps`-free codec).
 @derive(Eq, Show)
@@ -384,4 +477,218 @@ pub fn wire_load_u64_le(data: [u8], at: u64) -> u64 {
         | (data[at + 5].to_u64() << 40)
         | (data[at + 6].to_u64() << 48)
         | (data[at + 7].to_u64() << 56)
+}
+
+// =============================================================================
+// Authenticated Wire Protocol v2 (`TGB2`) — HMAC-SHA256 + Domain Separation
+// =============================================================================
+
+priv fn hex_nibble(b: u8) -> u8 fails { Error } {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    fail Error.InvalidArgs("invalid hex character in --auth-key")
+}
+
+/// Parses a strict 64-hex-character (32-byte) symmetric authentication key, rejecting all-zero keys.
+pub fn parse_auth_key_hex(hex: str) -> [u8; 32] fails { Error } {
+    let raw: [u8] = hex
+    if raw.len() != 64 {
+        fail Error.InvalidArgs("--auth-key must be exactly 64 hex characters (32 bytes)")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let any_nonzero: bool = false
+    for i in 0..32 {
+        let hi: u8 = hex_nibble(raw[i * 2])?
+        let lo: u8 = hex_nibble(raw[i * 2 + 1])?
+        let byte_val: u8 = (hi << 4) | lo
+        if byte_val != 0u8 {
+            any_nonzero = true
+        }
+        out[i] = byte_val
+    }
+    if !any_nonzero {
+        fail Error.InvalidArgs("--auth-key must not be all-zero")
+    }
+    out
+}
+
+priv fn auth_domain_prefix(direction: u8) -> [u8] fails { Error } {
+    if direction == AUTH_DIR_CLIENT_TO_SERVER { return b"TGB2-C2S-v2\x00" }
+    if direction == AUTH_DIR_SERVER_TO_CLIENT { return b"TGB2-S2C-v2\x00" }
+    if direction == AUTH_DIR_PEER_TO_PEER { return b"TGB2-P2P-v2\x00" }
+    fail Error.AuthFailed
+}
+
+/// Validates a 20-byte `TGB2` header and returns its `payload_len` before payload reads/allocation.
+/// Fails `Error.AuthFailed` if an unauthenticated `TGBL` header is presented where `TGB2` is expected.
+pub fn validate_auth_wire_header(hdr: [u8]) -> u64 fails { Error } {
+    if hdr.len() < 4 {
+        fail Error.WireTruncated
+    }
+    if hdr[0] == WIRE_MAGIC[0]
+        && hdr[1] == WIRE_MAGIC[1]
+        && hdr[2] == WIRE_MAGIC[2]
+        && hdr[3] == WIRE_MAGIC[3]
+    {
+        fail Error.AuthFailed
+    }
+    if hdr.len() < WIRE2_HEADER_LEN {
+        fail Error.WireTruncated
+    }
+    if hdr[0] != WIRE2_MAGIC[0]
+        || hdr[1] != WIRE2_MAGIC[1]
+        || hdr[2] != WIRE2_MAGIC[2]
+        || hdr[3] != WIRE2_MAGIC[3]
+        || hdr[4] != WIRE2_VERSION
+    {
+        fail Error.WireCorrupt
+    }
+    let status: u8 = hdr[6]
+    let direction: u8 = hdr[7]
+    if status != STATUS_OK && status != STATUS_ERR {
+        fail Error.WireCorrupt
+    }
+    if direction != AUTH_DIR_CLIENT_TO_SERVER
+        && direction != AUTH_DIR_SERVER_TO_CLIENT
+        && direction != AUTH_DIR_PEER_TO_PEER
+    {
+        fail Error.AuthFailed
+    }
+    let payload_len: u64 = wire_load_u32_le(hdr, 16).to_u64()
+    if payload_len > WIRE_MAX_PAYLOAD {
+        fail Error.WirePayloadTooLarge
+    }
+    payload_len
+}
+
+/// Encodes one HMAC-SHA256 authenticated `TGB2` frame into `out`.
+pub fn encode_auth_wire_frame(
+    op: u8,
+    status: u8,
+    direction: u8,
+    seq: u64,
+    payload: [u8],
+    key: [u8; 32],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if payload.len() > WIRE_MAX_PAYLOAD {
+        fail Error.WirePayloadTooLarge
+    }
+    if status != STATUS_OK && status != STATUS_ERR {
+        fail Error.WireCorrupt
+    }
+    let domain: [u8] = auth_domain_prefix(direction)?
+    let start: u64 = out.len()
+    out.push_bytes(WIRE2_MAGIC)
+    out.push_byte(WIRE2_VERSION)
+    out.push_byte(op)
+    out.push_byte(status)
+    out.push_byte(direction)
+    out.push_u64_le(seq)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    let end: u64 = out.len()
+
+    let mac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len() + (end - start))
+    mac_in.push_bytes(domain)
+    mac_in.push_bytes(out.view_range(start, end))
+    let tag: [u8; 32] = std.crypto.hmac_sha256(key, mac_in)
+    out.push_bytes(tag)
+}
+
+/// Decodes and constant-time HMAC-SHA256 verifies one exact `TGB2` frame.
+/// Strictly fail-closed (`Error.AuthFailed`) on unauthenticated `TGBL` frames, wrong direction,
+/// or invalid/tampered HMAC tags.
+pub fn decode_auth_wire_frame(
+    data: [u8],
+    expected_direction: u8,
+    key: [u8; 32],
+) -> AuthWireFrame fails { Error } {
+    if data.len() >= 4
+        && data[0] == WIRE_MAGIC[0]
+        && data[1] == WIRE_MAGIC[1]
+        && data[2] == WIRE_MAGIC[2]
+        && data[3] == WIRE_MAGIC[3]
+    {
+        fail Error.AuthFailed
+    }
+    if data.len() < WIRE2_HEADER_LEN + WIRE2_TAG_LEN {
+        fail Error.WireTruncated
+    }
+    let payload_len: u64 = validate_auth_wire_header(data[0..WIRE2_HEADER_LEN])?
+    let op: u8 = data[5]
+    let status: u8 = data[6]
+    let direction: u8 = data[7]
+    let seq: u64 = wire_load_u64_le(data, 8)
+    let body_end: u64 = WIRE2_HEADER_LEN + payload_len
+    let total_len: u64 = body_end + WIRE2_TAG_LEN
+    if data.len() < total_len {
+        fail Error.WireTruncated
+    }
+    if data.len() > total_len {
+        fail Error.WireCorrupt
+    }
+    if direction != expected_direction {
+        fail Error.AuthFailed
+    }
+    let domain: [u8] = auth_domain_prefix(expected_direction)?
+    let mac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len() + body_end)
+    mac_in.push_bytes(domain)
+    mac_in.push_bytes(data[0..body_end])
+    let tag_slice: [u8] = data[body_end..total_len]
+    if !std.crypto.hmac_sha256_verify(key, mac_in, tag_slice) {
+        fail Error.AuthFailed
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in WIRE2_HEADER_LEN..body_end {
+        payload.push(data[i])
+    }
+    AuthWireFrame { op, status, direction, seq, payload }
+}
+
+/// Encodes canonical 64-byte `OP_CLUSTER_STATUS` reply payload.
+pub fn encode_cluster_status(st: ClusterStatusReply) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CLUSTER_STATUS_PAYLOAD_LEN)
+    out.push_u64_le(st.replica_id)
+    out.push_u64_le(st.view)
+    out.push_byte(st.status_tag)
+    for _ in 0..7 {
+        out.push_byte(0u8)
+    }
+    out.push_u64_le(st.op_num)
+    out.push_u64_le(st.commit_num)
+    out.push_u64_le(st.applied_op)
+    out.push_u64_le(st.account_count)
+    out.push_u64_le(st.primary_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes canonical 64-byte `OP_CLUSTER_STATUS` reply payload, rejecting malformed status tags or reserved bytes.
+pub fn decode_cluster_status(payload: [u8]) -> ClusterStatusReply fails { Error } {
+    if payload.len() < CLUSTER_STATUS_PAYLOAD_LEN {
+        fail Error.WireTruncated
+    }
+    if payload.len() > CLUSTER_STATUS_PAYLOAD_LEN {
+        fail Error.WireCorrupt
+    }
+    let status_tag: u8 = payload[16]
+    if status_tag > 2u8 {
+        fail Error.WireCorrupt
+    }
+    for i in 17..24 {
+        if payload[i] != 0u8 {
+            fail Error.WireCorrupt
+        }
+    }
+    ClusterStatusReply {
+        replica_id: wire_load_u64_le(payload, 0),
+        view: wire_load_u64_le(payload, 8),
+        status_tag,
+        op_num: wire_load_u64_le(payload, 24),
+        commit_num: wire_load_u64_le(payload, 32),
+        applied_op: wire_load_u64_le(payload, 40),
+        account_count: wire_load_u64_le(payload, 48),
+        primary_id: wire_load_u64_le(payload, 56),
+    }
 }

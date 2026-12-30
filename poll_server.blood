@@ -1,0 +1,738 @@
+namespace tigerblood
+
+// =============================================================================
+// Concurrent Non-Blocking `std.sys.Poll` Multiplexed TCP Server
+// =============================================================================
+
+/// Default maximum simultaneous client TCP connections per server instance.
+pub const MAX_CONCURRENT_CLIENTS: u64 = 64
+/// Default per-connection idle/read deadline in milliseconds (evicts slowloris clients).
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 5_000
+/// Maximum allowed timeout configuration in milliseconds (24h; overflow-safe when converted to ns).
+pub const MAX_TIMEOUT_MS: u64 = 86_400_000
+/// Default `Poll.wait` slice in nanoseconds (10ms) so idle timeouts fire promptly.
+pub const POLL_SLICE_NS: u64 = 10_000_000
+/// Maximum bytes read from a single client socket per poll turn to preserve fairness across clients.
+pub const MAX_RECV_PER_TURN: u64 = 262_144
+/// Hard cap on buffered inbound bytes per connection (prevents memory exhaustion from slow/malicious peers).
+pub const MAX_RX_BUFFER_BYTES: u64 = 8_388_608
+/// Maximum queued outbound bytes per client before applying backpressure / closing slow readers.
+pub const MAX_TX_QUEUE_BYTES: u64 = 8_388_608
+/// Compaction threshold for partially drained outbound buffers (prevents trickle-reader memory growth).
+priv const TX_COMPACT_MIN_OFFSET: u64 = 65_536
+
+priv const POLL_TOKEN_LISTENER: u64 = 0
+
+/// Configuration for the concurrent non-blocking `PollServer`.
+@derive(Copy, Eq)
+pub struct PollServerConfig {
+    pub max_clients: u64 = MAX_CONCURRENT_CLIENTS
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+    /// Maximum milliseconds allowed to complete a partial frame once bytes start arriving (`0` = inherit `idle_timeout_ms`).
+    pub frame_timeout_ms: u64 = 0
+    pub max_requests_per_conn: u64 = MAX_REQUESTS_PER_CONNECTION
+    pub auth_key: Option<[u8; 32]> = .None
+}
+
+/// Owned per-client non-blocking connection state machine (`linear` because it owns `std.os.Fd`).
+priv linear struct PollClientConn {
+    token: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_offset: u64
+    last_activity_ns: u64
+    frame_start_ns: u64
+    requests_served: u64
+    auth_session: AuthSession
+    last_interest: Option<std.sys.Interest>
+    closing: bool
+    peer_eof: bool
+}
+
+/// Pure result of attempting to pop one complete client frame (`TGBL` or `TGB2`) from `rx`.
+@derive(Eq, Show)
+priv enum ClientFramePop {
+    NeedMore
+    Frame(WireFrame)
+    AuthFailed
+    Corrupt
+}
+
+/// Pure `TGBL` / `TGB2` inbound stream frame extractor shared by `PollServer` and `LiveClusterNode`.
+priv fn pop_next_client_frame(
+    mut rx: std.bytes.Bytes,
+    mut auth_session: AuthSession,
+    auth_key: Option<[u8; 32]>,
+    now_ns: u64,
+    mut frame_start_ns: u64,
+) -> ClientFramePop {
+    match auth_key {
+        .None => {
+            if rx.len() < WIRE_HEADER_LEN {
+                return ClientFramePop.NeedMore
+            }
+            let payload_len: u64 = match try validate_wire_header(rx.view_range(0, WIRE_HEADER_LEN)) {
+                .Ok(n) => n
+                .Err(_) => return ClientFramePop.Corrupt
+            }
+            let total_len: u64 = WIRE_HEADER_LEN + payload_len + WIRE_TRAILER_LEN
+            if rx.len() < total_len {
+                return ClientFramePop.NeedMore
+            }
+            let req: WireFrame = match try decode_wire_frame(rx.view_range(0, total_len)) {
+                .Ok(f) => f
+                .Err(_) => return ClientFramePop.Corrupt
+            }
+            rx.consume(total_len)
+            frame_start_ns = if rx.is_empty() { 0 } else { now_ns }
+            ClientFramePop.Frame(req)
+        }
+        .Some(key) => {
+            if rx.len() < 4 {
+                return ClientFramePop.NeedMore
+            }
+            if rx.byte(0) == WIRE_MAGIC[0]
+                && rx.byte(1) == WIRE_MAGIC[1]
+                && rx.byte(2) == WIRE_MAGIC[2]
+                && rx.byte(3) == WIRE_MAGIC[3]
+            {
+                return ClientFramePop.AuthFailed
+            }
+            if rx.len() < WIRE2_HEADER_LEN {
+                return ClientFramePop.NeedMore
+            }
+            let payload_len: u64 = match try validate_auth_wire_header(rx.view_range(0, WIRE2_HEADER_LEN)) {
+                .Ok(n) => n
+                .Err(e) => {
+                    if e is Error.AuthFailed {
+                        return ClientFramePop.AuthFailed
+                    }
+                    return ClientFramePop.Corrupt
+                }
+            }
+            let total_len: u64 = WIRE2_HEADER_LEN + payload_len + WIRE2_TAG_LEN
+            if rx.len() < total_len {
+                return ClientFramePop.NeedMore
+            }
+            let frame: AuthWireFrame = match try decode_auth_wire_frame(
+                rx.view_range(0, total_len),
+                AUTH_DIR_CLIENT_TO_SERVER,
+                key,
+            ) {
+                .Ok(f) => f
+                .Err(e) => {
+                    if e is Error.AuthFailed {
+                        return ClientFramePop.AuthFailed
+                    }
+                    return ClientFramePop.Corrupt
+                }
+            }
+            rx.consume(total_len)
+            frame_start_ns = if rx.is_empty() { 0 } else { now_ns }
+            if (try auth_session.check_recv_seq(frame.seq)) is .Err(_) {
+                return ClientFramePop.AuthFailed
+            }
+            ClientFramePop.Frame(WireFrame {
+                op: frame.op,
+                status: frame.status,
+                payload: frame.payload,
+            })
+        }
+    }
+}
+
+/// Non-blocking kqueue/epoll multiplexed TigerBlood TCP server (`linear`: call `close_quiet`).
+pub linear struct PollServer {
+    priv listener: std.os.Fd
+    priv poller: std.sys.Poller
+    priv bound_port: u16
+    priv config: PollServerConfig
+    priv clients: Vec<PollClientConn>
+    priv events: Vec<std.sys.PollEvent>
+    priv next_token: u64
+    priv total_requests_served: u64
+    priv total_clients_accepted: u64
+    priv total_clients_evicted: u64
+}
+
+pub fn PollServer.port(srv: PollServer) -> u16 {
+    srv.bound_port
+}
+
+priv fn poll_server_active_clients(srv: PollServer) -> u64 {
+    srv.clients.len()
+}
+
+pub fn PollServer.total_requests(srv: PollServer) -> u64 {
+    srv.total_requests_served
+}
+
+priv fn poll_server_total_evicted(srv: PollServer) -> u64 {
+    srv.total_clients_evicted
+}
+
+priv fn poll_deregister_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match try std.sys.Poll.deregister_fd(mut poller, fd) {
+        .Ok(_) => {}
+        .Err(ioe) => { let _ = ioe.kind }
+    }
+}
+
+priv fn poll_close_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => {}
+        .Err(ioe) => { let _ = ioe.kind }
+    }
+}
+
+/// Binds a non-blocking TCP listener on `127.0.0.1:port` (`port == 0` picks an ephemeral port)
+/// and registers it in a fresh kernel `std.sys.Poller`.
+pub fn PollServer.bind(
+    port: u16,
+    config: PollServerConfig,
+) -> PollServer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if config.idle_timeout_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("idle_timeout_ms exceeds maximum allowed timeout")
+    }
+    if config.frame_timeout_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("frame_timeout_ms exceeds maximum allowed timeout")
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port),
+        std.sys.ListenOptions {},
+    ) catch { e => fail Error.Io("$e") }
+
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io("$e")
+        }
+    }
+    let bound_port: u16 = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io("$e")
+        }
+    }
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: POLL_TOKEN_LISTENER },
+        std.sys.Interest.of(.Readable),
+    ) catch {
+        e => {
+            poll_close_quiet(mut poller)
+            std.sys.Net.close_quiet(move listener)
+            fail Error.Io("$e")
+        }
+    }
+
+    PollServer {
+        listener,
+        poller,
+        bound_port,
+        config,
+        clients: Vec.with_capacity(config.max_clients),
+        events: Vec.with_capacity(128),
+        next_token: 1,
+        total_requests_served: 0,
+        total_clients_accepted: 0,
+        total_clients_evicted: 0,
+    }
+}
+
+/// Closes all active client sockets, the listener, and the kernel poller cleanly.
+pub fn PollServer.close_quiet(move srv: PollServer) needs { std.sys.Net, std.sys.Poll } {
+    let PollServer { listener, poller, clients, .. } = move srv
+    for conn in move clients {
+        let PollClientConn { fd, .. } = move conn
+        poll_deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    poll_deregister_quiet(mut poller, listener.borrow())
+    std.sys.Net.close_quiet(move listener)
+    poll_close_quiet(mut poller)
+}
+
+priv fn poll_find_client(clients: [PollClientConn], token: u64) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn poll_remove_client(
+    mut srv: PollServer,
+    idx: u64,
+    evicted: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    match try srv.clients.swap_remove(idx) {
+        .Ok(conn) => {
+            let PollClientConn { fd, .. } = move conn
+            poll_deregister_quiet(mut srv.poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            if evicted {
+                srv.total_clients_evicted += 1
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Compacts a partially drained outbound buffer to prevent trickle readers from growing `tx` unboundedly.
+priv fn compact_tx_buffer(mut tx: std.bytes.Bytes, offset: u64) -> u64 {
+    if offset == tx.len() {
+        tx.clear()
+        return 0
+    }
+    if offset >= TX_COMPACT_MIN_OFFSET || offset * 2 >= tx.len() {
+        tx.consume(offset)
+        return 0
+    }
+    offset
+}
+
+/// Computes the next kernel `std.sys.Interest` for a client socket (`closing` suppresses `.Readable`).
+priv fn compute_client_interest(
+    closing: bool,
+    peer_eof: bool,
+    paused_read: bool,
+    has_tx: bool,
+) -> Option<std.sys.Interest> {
+    let need_read: bool = !closing && !peer_eof && !paused_read
+    if need_read && has_tx {
+        return .Some(std.sys.Interest.of(.Readable).with(.Writable))
+    }
+    if has_tx {
+        return .Some(std.sys.Interest.of(.Writable))
+    }
+    if need_read {
+        return .Some(std.sys.Interest.of(.Readable))
+    }
+    .None
+}
+
+/// Returns `true` when `limit_ns != 0` and at least `limit_ns` has elapsed since `since_ns`.
+priv fn is_deadline_elapsed(now_ns: u64, since_ns: u64, limit_ns: u64) -> bool {
+    limit_ns != 0 && now_ns.saturating_sub(since_ns) >= limit_ns
+}
+
+/// Returns `true` when a buffered inbound stream exceeds `MAX_RX_BUFFER_BYTES`.
+priv fn rx_exceeds_cap(rx_len: u64) -> bool {
+    rx_len > MAX_RX_BUFFER_BYTES
+}
+
+/// Returns `true` when queued outbound bytes reached or exceeded `cap`.
+priv fn tx_queue_at_cap(tx_len: u64, tx_offset: u64, cap: u64) -> bool {
+    tx_len - tx_offset >= cap
+}
+
+/// Returns `true` when `max_requests != 0` and `served >= max_requests`.
+priv fn reached_request_cap(served: u64, max_requests: u64) -> bool {
+    max_requests != 0 && served >= max_requests
+}
+
+/// Updates kernel poll interest for `fd` only when `next_interest` differs from `last_interest`.
+priv fn sync_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    token: u64,
+    mut last_interest: Option<std.sys.Interest>,
+    next_interest: Option<std.sys.Interest>,
+) -> bool needs { std.sys.Poll } {
+    if next_interest == last_interest {
+        return true
+    }
+    match next_interest {
+        .None => true
+        .Some(interest) => {
+            let res: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(
+                mut poller,
+                fd,
+                std.sys.Token { raw: token },
+                interest,
+            )
+            if res is .Ok(_) {
+                last_interest = next_interest
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn poll_sync_interest(
+    mut poller: std.sys.Poller,
+    mut conn: PollClientConn,
+) -> bool needs { std.sys.Poll } {
+    let next_interest: Option<std.sys.Interest> = compute_client_interest(
+        conn.closing,
+        conn.peer_eof,
+        false,
+        conn.tx_offset != conn.tx.len(),
+    )
+    sync_fd_interest(mut poller, conn.fd.borrow(), conn.token, mut conn.last_interest, next_interest)
+}
+
+priv fn poll_queue_error_reply(
+    mut conn: PollClientConn,
+    auth_key: Option<[u8; 32]>,
+    op: u8,
+    err: Error,
+) -> bool {
+    let msg: Vec<u8> = std.bytes.of_str(opaque_wire_error(err))
+    match auth_key {
+        .None => {
+            let res: Result<(), Error> = try encode_wire_frame(op, STATUS_ERR, msg, mut conn.tx)
+            res is .Ok(_)
+        }
+        .Some(key) => {
+            let seq: u64 = match try conn.auth_session.take_send_seq() {
+                .Ok(s) => s
+                .Err(_) => return false
+            }
+            let res: Result<(), Error> = try encode_auth_wire_frame(
+                op,
+                STATUS_ERR,
+                AUTH_DIR_SERVER_TO_CLIENT,
+                seq,
+                msg,
+                key,
+                mut conn.tx,
+            )
+            res is .Ok(_)
+        }
+    }
+}
+
+/// Shared non-blocking TX socket flush + prefix compaction (used by `PollServer` and `LiveClusterNode`).
+priv fn nb_flush_tx_from(
+    fd: std.os.Fd,
+    mut tx: std.bytes.Bytes,
+    mut tx_offset: u64,
+    mut last_activity_ns: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Net } {
+    while tx_offset != tx.len() {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, tx_offset)
+        match res {
+            .Ok(sent) => {
+                if sent == 0 {
+                    break
+                }
+                tx_offset += sent
+                last_activity_ns = now_ns
+            }
+            .Err(ioe) => {
+                if ioe.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    tx_offset = compact_tx_buffer(mut tx, tx_offset)
+    true
+}
+
+/// Shared non-blocking RX socket drain with `MAX_RECV_PER_TURN`, `MAX_RX_BUFFER_BYTES`, and `frame_start_ns`.
+priv fn nb_drain_rx_into(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut peer_eof: bool,
+    mut last_activity_ns: u64,
+    mut frame_start_ns: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Net } {
+    let was_empty: bool = rx.is_empty()
+    let budget: u64 = MAX_RECV_PER_TURN
+    while budget != 0 {
+        let chunk: u64 = std.num.min(budget, 65_536)
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, chunk)
+        match res {
+            .Ok(got) => {
+                if got == 0 {
+                    peer_eof = true
+                    break
+                }
+                last_activity_ns = now_ns
+                if rx_exceeds_cap(rx.len()) {
+                    return false
+                }
+                budget -= got
+                if got < chunk {
+                    break
+                }
+            }
+            .Err(ioe) => {
+                if ioe.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    if was_empty && !rx.is_empty() {
+        frame_start_ns = now_ns
+    }
+    true
+}
+
+/// Flushes queued bytes from `conn.tx` without blocking and compacts drained prefixes.
+priv fn poll_flush_tx(mut conn: PollClientConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    nb_flush_tx_from(conn.fd, mut conn.tx, mut conn.tx_offset, mut conn.last_activity_ns, now_ns)
+}
+
+/// Reads available non-blocking bytes into `conn.rx` up to `MAX_RECV_PER_TURN` and `MAX_RX_BUFFER_BYTES`.
+priv fn poll_drain_rx(mut conn: PollClientConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    nb_drain_rx_into(conn.fd, mut conn.rx, mut conn.peer_eof, mut conn.last_activity_ns, mut conn.frame_start_ns, now_ns)
+}
+
+priv fn poll_queue_reply(
+    mut conn: PollClientConn,
+    auth_key: Option<[u8; 32]>,
+    reply: WireFrame,
+) -> bool {
+    match auth_key {
+        .None => (try encode_wire_frame(reply.op, reply.status, reply.payload, mut conn.tx)) is .Ok(_)
+        .Some(key) => {
+            let send_seq: u64 = match try conn.auth_session.take_send_seq() {
+                .Ok(s) => s
+                .Err(_) => return false
+            }
+            (try encode_auth_wire_frame(
+                reply.op,
+                reply.status,
+                AUTH_DIR_SERVER_TO_CLIENT,
+                send_seq,
+                reply.payload,
+                key,
+                mut conn.tx,
+            )) is .Ok(_)
+        }
+    }
+}
+
+/// Parses and dispatches all complete frames buffered in `conn.rx` against `store`.
+/// Returns `(handled_count, keep_alive)`. Fails only on fatal `Error.StorePoisoned`.
+priv fn poll_process_rx(
+    mut conn: PollClientConn,
+    mut store: WalStore,
+    config: PollServerConfig,
+    now_ns: u64,
+) -> (u64, bool) needs { std.sys.Fs, std.sys.Net } fails { Error } {
+    let handled: u64 = 0
+    while !conn.closing {
+        if tx_queue_at_cap(conn.tx.len(), conn.tx_offset, MAX_TX_QUEUE_BYTES) {
+            return (handled, false)
+        }
+        let step: ClientFramePop = pop_next_client_frame(
+            mut conn.rx,
+            mut conn.auth_session,
+            config.auth_key,
+            now_ns,
+            mut conn.frame_start_ns,
+        )
+        match step {
+            ClientFramePop.NeedMore => break
+            ClientFramePop.Corrupt => return (handled, false)
+            ClientFramePop.AuthFailed => {
+                let _ = poll_queue_error_reply(mut conn, config.auth_key, 0u8, Error.AuthFailed)
+                conn.closing = true
+                break
+            }
+            ClientFramePop.Frame(req) => {
+                let req_op: u8 = req.op
+                let reply: WireFrame = handle_wire_request(mut store, req) catch {
+                    e => {
+                        if e is Error.StorePoisoned {
+                            let _ = poll_queue_error_reply(mut conn, config.auth_key, req_op, e)
+                            let _ = poll_flush_tx(mut conn, now_ns)
+                            fail Error.StorePoisoned
+                        }
+                        let code_bytes: Vec<u8> = std.bytes.of_str(opaque_wire_error(e))
+                        WireFrame { op: req_op, status: STATUS_ERR, payload: code_bytes }
+                    }
+                }
+                if !poll_queue_reply(mut conn, config.auth_key, reply) {
+                    return (handled, false)
+                }
+                conn.requests_served += 1
+                handled += 1
+                if store.is_poisoned() {
+                    let _ = poll_flush_tx(mut conn, now_ns)
+                    fail Error.StorePoisoned
+                }
+                if reached_request_cap(conn.requests_served, config.max_requests_per_conn) {
+                    conn.closing = true
+                }
+            }
+        }
+    }
+    (handled, true)
+}
+
+priv fn poll_accept_ready(
+    mut srv: PollServer,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(srv.listener)
+        match res {
+            .Ok(client_fd) => {
+                if srv.clients.len() >= srv.config.max_clients {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let token: u64 = srv.next_token
+                srv.next_token += 1
+                let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                    mut srv.poller,
+                    client_fd.borrow(),
+                    std.sys.Token { raw: token },
+                    std.sys.Interest.of(.Readable),
+                )
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                srv.clients.push(PollClientConn {
+                    token,
+                    fd: move client_fd,
+                    rx: std.bytes.Bytes.with_capacity(512),
+                    tx: std.bytes.Bytes.with_capacity(512),
+                    tx_offset: 0,
+                    last_activity_ns: now_ns,
+                    frame_start_ns: 0,
+                    requests_served: 0,
+                    auth_session: AuthSession.new(),
+                    last_interest: .Some(std.sys.Interest.of(.Readable)),
+                    closing: false,
+                    peer_eof: false,
+                })
+                srv.total_clients_accepted += 1
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Runs one non-blocking poll turn (up to `timeout_ns`), servicing accepts, concurrent reads/writes,
+/// request dispatch, and idle/slowloris connection eviction. Returns requests served in this turn.
+pub fn PollServer.step_once(
+    mut srv: PollServer,
+    mut store: WalStore,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if store.is_poisoned() {
+        fail Error.StorePoisoned
+    }
+    let _ = std.sys.Poll.wait(mut srv.poller, mut srv.events, .Some(timeout_ns)) catch {
+        e => fail Error.Io("$e")
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let served_this_step: u64 = 0
+    let ev_count: u64 = srv.events.len()
+
+    for ei in 0..ev_count {
+        let ev: std.sys.PollEvent = srv.events[ei]
+        if ev.token.raw == POLL_TOKEN_LISTENER {
+            poll_accept_ready(mut srv, now_ns)
+            continue
+        }
+        let maybe_idx: Option<u64> = poll_find_client(srv.clients, ev.token.raw)
+        if maybe_idx is .None {
+            continue
+        }
+        let idx: u64 = match maybe_idx {
+            .Some(i) => i
+            .None => 0
+        }
+        if ev.error {
+            poll_remove_client(mut srv, idx, false)
+            continue
+        }
+
+        let alive: bool = true
+        if !srv.clients[idx].closing && (ev.readable || ev.hangup) {
+            alive = poll_drain_rx(mut srv.clients[idx], now_ns)
+            if alive {
+                let (done, keep) = poll_process_rx(mut srv.clients[idx], mut store, srv.config, now_ns)?
+                served_this_step += done
+                srv.total_requests_served += done
+                if !keep {
+                    alive = false
+                }
+            }
+        }
+        if alive {
+            alive = poll_flush_tx(mut srv.clients[idx], now_ns)
+        }
+        if !alive {
+            poll_remove_client(mut srv, idx, false)
+            continue
+        }
+        let tx_empty: bool = srv.clients[idx].tx_offset == srv.clients[idx].tx.len()
+        if (srv.clients[idx].closing || srv.clients[idx].peer_eof) && tx_empty {
+            poll_remove_client(mut srv, idx, false)
+            continue
+        }
+        if !poll_sync_interest(mut srv.poller, mut srv.clients[idx]) {
+            poll_remove_client(mut srv, idx, false)
+        }
+    }
+
+    // Evict idle or trickle-slowloris clients whose inactivity or partial-frame duration exceeded limits.
+    let idle_limit_ns: u64 = srv.config.idle_timeout_ms * 1_000_000
+    let frame_timeout_ms: u64 = if srv.config.frame_timeout_ms != 0 {
+        srv.config.frame_timeout_ms
+    } else {
+        srv.config.idle_timeout_ms
+    }
+    let frame_limit_ns: u64 = frame_timeout_ms * 1_000_000
+    let i: u64 = 0
+    while i < srv.clients.len() {
+        let idle_expired: bool = is_deadline_elapsed(now_ns, srv.clients[i].last_activity_ns, idle_limit_ns)
+        let fstart_ns: u64 = srv.clients[i].frame_start_ns
+        let frame_expired: bool = fstart_ns != 0 && is_deadline_elapsed(now_ns, fstart_ns, frame_limit_ns)
+        if idle_expired || frame_expired {
+            poll_remove_client(mut srv, i, true)
+        } else {
+            i += 1
+        }
+    }
+
+    served_this_step
+}
+
+/// Binds `127.0.0.1:port` with a non-blocking `PollServer`, writes `banner` ONLY after listen succeeds,
+/// and serves concurrent clients until `max_requests` are completed (`0` = run forever) or `StorePoisoned`.
+pub fn run_poll_tcp_server_with_banner(
+    mut store: WalStore,
+    port: u16,
+    config: PollServerConfig,
+    max_requests: u64,
+    banner: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let srv: PollServer = PollServer.bind(port, config)?
+    defer srv.close_quiet()
+    let _: u16 = srv.port()
+    std.sys.Stdio.write_out(banner) catch { e => fail Error.Io("$e") }
+    loop {
+        if reached_request_cap(srv.total_requests(), max_requests) {
+            break
+        }
+        let _ = srv.step_once(mut store, POLL_SLICE_NS)?
+    }
+    srv.total_requests()
+}

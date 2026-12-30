@@ -17,12 +17,15 @@ pub enum Error {
     WireTruncated
     WirePayloadTooLarge
     WireChecksumMismatch
+    AuthFailed
+    NotPrimary(u64)
     UnsupportedOp(u8)
     RemoteError(str)
     PayloadMissing(u64)
     PayloadHashMismatch(u64)
     ClusterDivergence(str)
     LivenessViolation(str)
+    ClusterTimeout
     VoprViolation(str)
     InvalidArgs(str)
 }
@@ -78,6 +81,14 @@ pub fn WalStore.is_poisoned(store: WalStore) -> bool {
     store.poisoned
 }
 
+priv fn wal_store_mark_poisoned(mut store: WalStore) {
+    store.poisoned = true
+}
+
+priv fn wal_store_sync_mode(store: WalStore) -> std.os.SyncMode {
+    store.sync_mode
+}
+
 pub fn WalStore.recovery(store: WalStore) -> RecoveryStats {
     store.recovery
 }
@@ -110,6 +121,18 @@ pub fn WalStore.snapshot_accounts(store: WalStore) -> Vec<blood_ledger.Account> 
 pub fn WalStore.verify_invariants(store: WalStore) -> Vec<blood_ledger.LedgerConservation> fails { Error } {
     if store.poisoned { fail Error.StorePoisoned }
     store.ledger.verify_invariants() catch { e => fail Error.Ledger(e) }
+}
+
+/// Returns true if any account currently holds nonzero `debits_pending` or `credits_pending`.
+pub fn WalStore.has_open_pending(store: WalStore) -> bool fails { Error } {
+    if store.poisoned { fail Error.StorePoisoned }
+    let accts: Vec<blood_ledger.Account> = store.ledger.snapshot_accounts()
+    for i in 0..accts.len() {
+        if !accts[i].debits_pending.is_zero() || !accts[i].credits_pending.is_zero() {
+            return true
+        }
+    }
+    false
 }
 
 /// Opens (or creates) a durable WAL store at `path` under an exclusive non-blocking file lock.
@@ -338,6 +361,21 @@ pub fn WalStore.expire_pending(mut store: WalStore, now_timestamp: u64) -> u64 n
     }
     store.append_and_sync(frame, next_seq, crc)?
     expired
+}
+
+/// Idempotent pending-hold expiration for live servers: when NO open pending holds exist,
+/// returns `0` immediately without advancing `last_timestamp` or appending any WAL frame.
+pub fn WalStore.expire_pending_if_active(
+    mut store: WalStore,
+    now_timestamp: u64,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if store.poisoned {
+        fail Error.StorePoisoned
+    }
+    if !store.has_open_pending()? {
+        return 0
+    }
+    store.expire_pending(now_timestamp)?
 }
 
 priv fn WalStore.append_and_sync(

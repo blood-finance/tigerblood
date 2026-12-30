@@ -1,0 +1,432 @@
+namespace tigerblood
+
+// =============================================================================
+// Peer-to-Peer VSR Binary Wire Codec (`TBPR`, pure `needs {}`)
+// =============================================================================
+// Layout:
+//   [magic: 4B "TBPR"][version: 1B = 1][flags: 1B][reserved: 2B = 0][body_len: u32 LE]
+//   [body: body_len bytes]
+//   [crc32_ieee: 4B LE]
+//   ([hmac_sha256: 32B] when `flags & PEER_FLAG_AUTH != 0`)
+//
+// Body layout:
+//   [from_replica: u64 LE][to_replica: u64 LE][seq: u64 LE][session_id: u64 LE][msg_tag: u8]
+//   [msg_fields...]
+//   [payload_count: u32 LE]([client_id: u64 LE][request_num: u64 LE][len: u32 LE][bytes])*
+
+pub const PEER_MAGIC: [u8; 4] = b"TBPR"
+pub const PEER_VERSION: u8 = 1
+pub const PEER_HEADER_LEN: u64 = 12
+pub const PEER_CRC_LEN: u64 = 4
+pub const PEER_MAC_LEN: u64 = 32
+pub const PEER_FLAG_NONE: u8 = 0
+pub const PEER_FLAG_AUTH: u8 = 1
+
+pub const PEER_MAX_BODY: u64 = 4_194_304
+pub const PEER_MAX_LOG_ENTRIES: u64 = 4_096
+pub const PEER_MAX_ATTACHED_PAYLOADS: u64 = 4_096
+pub const PEER_MAX_PAYLOAD_BYTES: u64 = 4_194_304
+
+pub const VSR_TAG_PREPARE: u8 = 1
+pub const VSR_TAG_PREPARE_OK: u8 = 2
+pub const VSR_TAG_COMMIT: u8 = 3
+pub const VSR_TAG_START_VIEW_CHANGE: u8 = 4
+pub const VSR_TAG_DO_VIEW_CHANGE: u8 = 5
+pub const VSR_TAG_START_VIEW: u8 = 6
+pub const VSR_TAG_REQUEST_PREPARE: u8 = 7
+
+/// Canonical serialized `ClusterOp` payload attached alongside `Prepare`, `DoViewChange`, or `StartView`.
+@derive(Eq, Show)
+pub struct AttachedPayload {
+    pub client_id: u64
+    pub request_num: u64
+    pub payload: Vec<u8>
+}
+
+/// Routed peer-to-peer VSR envelope carrying a `blood_vsr.VsrMessage`, per-connection monotonic
+/// `seq` + `session_id` anti-replay metadata, plus optional attached canonical `ClusterOp`
+/// payload(s) for live TCP replication and view-change catch-up.
+@derive(Eq, Show)
+pub struct PeerEnvelope {
+    pub from_replica: u64
+    pub to_replica: u64
+    pub seq: u64 = 0
+    pub session_id: u64 = 0
+    pub message: blood_vsr.VsrMessage
+    pub payloads: Vec<AttachedPayload>
+}
+
+pub fn PeerEnvelope.plain(env: blood_vsr.Envelope) -> PeerEnvelope {
+    PeerEnvelope {
+        from_replica: env.from,
+        to_replica: env.to,
+        seq: 0,
+        session_id: 0,
+        message: env.msg.clone(),
+        payloads: [],
+    }
+}
+
+pub fn PeerEnvelope.with_payload(
+    env: blood_vsr.Envelope,
+    client_id: u64,
+    request_num: u64,
+    payload: Vec<u8>,
+) -> PeerEnvelope {
+    PeerEnvelope {
+        from_replica: env.from,
+        to_replica: env.to,
+        seq: 0,
+        session_id: 0,
+        message: env.msg.clone(),
+        payloads: [AttachedPayload { client_id, request_num, payload: payload.clone() }],
+    }
+}
+
+/// Header summary returned by `validate_peer_header` before allocating/reading the body.
+@derive(Copy, Eq, Show)
+pub struct PeerHeaderInfo {
+    pub body_len: u64
+    pub has_auth: bool
+    pub total_len: u64
+}
+
+/// Validates a 12-byte `TBPR` peer header and computes the exact expected frame length.
+/// Fails `Error.AuthFailed` if `require_auth` is true and the frame lacks `PEER_FLAG_AUTH`
+/// (or if an authenticated frame is sent when auth is disabled).
+pub fn validate_peer_header(hdr: [u8], require_auth: bool) -> PeerHeaderInfo fails { Error } {
+    if hdr.len() < PEER_HEADER_LEN {
+        fail Error.WireTruncated
+    }
+    if hdr[0] != PEER_MAGIC[0]
+        || hdr[1] != PEER_MAGIC[1]
+        || hdr[2] != PEER_MAGIC[2]
+        || hdr[3] != PEER_MAGIC[3]
+        || hdr[4] != PEER_VERSION
+    {
+        fail Error.WireCorrupt
+    }
+    let flags: u8 = hdr[5]
+    if hdr[6] != 0u8 || hdr[7] != 0u8 {
+        fail Error.WireCorrupt
+    }
+    if flags != PEER_FLAG_NONE && flags != PEER_FLAG_AUTH {
+        fail Error.WireCorrupt
+    }
+    let has_auth: bool = flags == PEER_FLAG_AUTH
+    if require_auth && !has_auth {
+        fail Error.AuthFailed
+    }
+    if !require_auth && has_auth {
+        fail Error.AuthFailed
+    }
+    let body_len: u64 = wire_load_u32_le(hdr, 8).to_u64()
+    if body_len > PEER_MAX_BODY {
+        fail Error.WirePayloadTooLarge
+    }
+    let trailer: u64 = if has_auth { PEER_CRC_LEN + PEER_MAC_LEN } else { PEER_CRC_LEN }
+    PeerHeaderInfo {
+        body_len,
+        has_auth,
+        total_len: PEER_HEADER_LEN + body_len + trailer,
+    }
+}
+
+priv fn push_log_entry(entry: blood_vsr.LogEntry, mut out: std.bytes.Bytes) {
+    out.push_u64_le(entry.op)
+    out.push_u64_le(entry.view)
+    out.push_u64_le(entry.client_id)
+    out.push_u64_le(entry.request_num)
+    out.push_u64_le(entry.payload_hash)
+}
+
+priv fn read_log_entry(data: [u8], pos: u64) -> blood_vsr.LogEntry fails { Error } {
+    if data.len().saturating_sub(pos) < 40 {
+        fail Error.WireTruncated
+    }
+    blood_vsr.LogEntry {
+        op: wire_load_u64_le(data, pos),
+        view: wire_load_u64_le(data, pos + 8),
+        client_id: wire_load_u64_le(data, pos + 16),
+        request_num: wire_load_u64_le(data, pos + 24),
+        payload_hash: wire_load_u64_le(data, pos + 32),
+    }
+}
+
+/// Encodes a `PeerEnvelope` into a `TBPR` frame with IEEE CRC-32 and optional HMAC-SHA256 tag.
+pub fn encode_peer_envelope(
+    env: PeerEnvelope,
+    auth_key: Option<[u8; 32]>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if env.payloads.len() > PEER_MAX_ATTACHED_PAYLOADS {
+        fail Error.BatchTooLarge
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(144)
+    body.push_u64_le(env.from_replica)
+    body.push_u64_le(env.to_replica)
+    body.push_u64_le(env.seq)
+    body.push_u64_le(env.session_id)
+
+    match env.message {
+        blood_vsr.VsrMessage.Prepare { view, op, commit, entry } => {
+            body.push_byte(VSR_TAG_PREPARE)
+            body.push_u64_le(view)
+            body.push_u64_le(op)
+            body.push_u64_le(commit)
+            push_log_entry(entry, mut body)
+        }
+        blood_vsr.VsrMessage.PrepareOk { view, op, replica_id } => {
+            body.push_byte(VSR_TAG_PREPARE_OK)
+            body.push_u64_le(view)
+            body.push_u64_le(op)
+            body.push_u64_le(replica_id)
+        }
+        blood_vsr.VsrMessage.Commit { view, commit } => {
+            body.push_byte(VSR_TAG_COMMIT)
+            body.push_u64_le(view)
+            body.push_u64_le(commit)
+        }
+        blood_vsr.VsrMessage.StartViewChange { view, replica_id } => {
+            body.push_byte(VSR_TAG_START_VIEW_CHANGE)
+            body.push_u64_le(view)
+            body.push_u64_le(replica_id)
+        }
+        blood_vsr.VsrMessage.DoViewChange { view, old_normal_view, op_num, commit_num, replica_id, log } => {
+            if log.len() > PEER_MAX_LOG_ENTRIES {
+                fail Error.BatchTooLarge
+            }
+            body.push_byte(VSR_TAG_DO_VIEW_CHANGE)
+            body.push_u64_le(view)
+            body.push_u64_le(old_normal_view)
+            body.push_u64_le(op_num)
+            body.push_u64_le(commit_num)
+            body.push_u64_le(replica_id)
+            body.push_u32_le(log.len().to_u32())
+            for i in 0..log.len() {
+                push_log_entry(log[i], mut body)
+            }
+        }
+        blood_vsr.VsrMessage.StartView { view, op_num, commit_num, log } => {
+            if log.len() > PEER_MAX_LOG_ENTRIES {
+                fail Error.BatchTooLarge
+            }
+            body.push_byte(VSR_TAG_START_VIEW)
+            body.push_u64_le(view)
+            body.push_u64_le(op_num)
+            body.push_u64_le(commit_num)
+            body.push_u32_le(log.len().to_u32())
+            for i in 0..log.len() {
+                push_log_entry(log[i], mut body)
+            }
+        }
+        blood_vsr.VsrMessage.RequestPrepare { view, op } => {
+            body.push_byte(VSR_TAG_REQUEST_PREPARE)
+            body.push_u64_le(view)
+            body.push_u64_le(op)
+        }
+    }
+
+    body.push_u32_le(env.payloads.len().to_u32())
+    for i in 0..env.payloads.len() {
+        let p_len: u64 = env.payloads[i].payload.len()
+        if p_len > PEER_MAX_BODY || body.len() > PEER_MAX_BODY - p_len {
+            fail Error.WirePayloadTooLarge
+        }
+        body.push_u64_le(env.payloads[i].client_id)
+        body.push_u64_le(env.payloads[i].request_num)
+        body.push_u32_le(p_len.to_u32())
+        body.push_bytes(env.payloads[i].payload)
+    }
+
+    if body.len() > PEER_MAX_BODY {
+        fail Error.WirePayloadTooLarge
+    }
+
+    let start: u64 = out.len()
+    let flags: u8 = if auth_key.is_some() { PEER_FLAG_AUTH } else { PEER_FLAG_NONE }
+    out.push_bytes(PEER_MAGIC)
+    out.push_byte(PEER_VERSION)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    let crc_end: u64 = out.len()
+    let crc: u32 = blood_ledger.crc32_ieee(out.view_range(start, crc_end))
+    out.push_u32_le(crc)
+
+    if auth_key is .Some(key) {
+        let mac_end: u64 = out.len()
+        let domain: [u8] = b"TBPR-P2P-v1\x00"
+        let mac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len() + (mac_end - start))
+        mac_in.push_bytes(domain)
+        mac_in.push_bytes(out.view_range(start, mac_end))
+        let tag: [u8; 32] = std.crypto.hmac_sha256(key, mac_in)
+        out.push_bytes(tag)
+    }
+}
+
+priv fn read_u64_checked(data: [u8], pos: u64) -> u64 fails { Error } {
+    if data.len().saturating_sub(pos) < 8 {
+        fail Error.WireTruncated
+    }
+    wire_load_u64_le(data, pos)
+}
+
+priv fn read_u32_checked(data: [u8], pos: u64) -> u32 fails { Error } {
+    if data.len().saturating_sub(pos) < 4 {
+        fail Error.WireTruncated
+    }
+    wire_load_u32_le(data, pos)
+}
+
+/// Decodes and verifies one exact `TBPR` peer frame, checking optional HMAC-SHA256 first,
+/// then IEEE CRC-32, bounded log/payload limits, and strict trailing-byte rejection.
+pub fn decode_peer_envelope(
+    data: [u8],
+    auth_key: Option<[u8; 32]>,
+) -> PeerEnvelope fails { Error } {
+    let require_auth: bool = auth_key.is_some()
+    let hdr: PeerHeaderInfo = validate_peer_header(data, require_auth)?
+    if data.len() < hdr.total_len {
+        fail Error.WireTruncated
+    }
+    if data.len() > hdr.total_len {
+        fail Error.WireCorrupt
+    }
+    let body_end: u64 = PEER_HEADER_LEN + hdr.body_len
+    let crc_end: u64 = body_end + PEER_CRC_LEN
+
+    // Verify HMAC-SHA256 in constant time BEFORE inspecting body or CRC when auth is enabled.
+    if auth_key is .Some(key) {
+        let domain: [u8] = b"TBPR-P2P-v1\x00"
+        let mac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len() + crc_end)
+        mac_in.push_bytes(domain)
+        mac_in.push_bytes(data[0..crc_end])
+        let tag: [u8] = data[crc_end..hdr.total_len]
+        if !std.crypto.hmac_sha256_verify(key, mac_in, tag) {
+            fail Error.AuthFailed
+        }
+    }
+
+    let want_crc: u32 = wire_load_u32_le(data, body_end)
+    let got_crc: u32 = blood_ledger.crc32_ieee(data[0..body_end])
+    if got_crc != want_crc {
+        fail Error.WireChecksumMismatch
+    }
+
+    let body: [u8] = data[PEER_HEADER_LEN..body_end]
+    if body.len() < 33 {
+        fail Error.WireTruncated
+    }
+    let from_replica: u64 = wire_load_u64_le(body, 0)
+    let to_replica: u64 = wire_load_u64_le(body, 8)
+    let seq: u64 = wire_load_u64_le(body, 16)
+    let session_id: u64 = wire_load_u64_le(body, 24)
+    let msg_tag: u8 = body[32]
+    let pos: u64 = 33
+
+    let message: blood_vsr.VsrMessage = if msg_tag == VSR_TAG_PREPARE {
+        let view: u64 = read_u64_checked(body, pos)?
+        let op: u64 = read_u64_checked(body, pos + 8)?
+        let commit: u64 = read_u64_checked(body, pos + 16)?
+        let entry: blood_vsr.LogEntry = read_log_entry(body, pos + 24)?
+        pos += 64
+        blood_vsr.VsrMessage.Prepare { view, op, commit, entry }
+    } else if msg_tag == VSR_TAG_PREPARE_OK {
+        let view: u64 = read_u64_checked(body, pos)?
+        let op: u64 = read_u64_checked(body, pos + 8)?
+        let replica_id: u64 = read_u64_checked(body, pos + 16)?
+        pos += 24
+        blood_vsr.VsrMessage.PrepareOk { view, op, replica_id }
+    } else if msg_tag == VSR_TAG_COMMIT {
+        let view: u64 = read_u64_checked(body, pos)?
+        let commit: u64 = read_u64_checked(body, pos + 8)?
+        pos += 16
+        blood_vsr.VsrMessage.Commit { view, commit }
+    } else if msg_tag == VSR_TAG_START_VIEW_CHANGE {
+        let view: u64 = read_u64_checked(body, pos)?
+        let replica_id: u64 = read_u64_checked(body, pos + 8)?
+        pos += 16
+        blood_vsr.VsrMessage.StartViewChange { view, replica_id }
+    } else if msg_tag == VSR_TAG_DO_VIEW_CHANGE {
+        let view: u64 = read_u64_checked(body, pos)?
+        let old_normal_view: u64 = read_u64_checked(body, pos + 8)?
+        let op_num: u64 = read_u64_checked(body, pos + 16)?
+        let commit_num: u64 = read_u64_checked(body, pos + 24)?
+        let replica_id: u64 = read_u64_checked(body, pos + 32)?
+        let log_len: u64 = read_u32_checked(body, pos + 40)?.to_u64()
+        pos += 44
+        if log_len > PEER_MAX_LOG_ENTRIES {
+            fail Error.BatchTooLarge
+        }
+        let log: Vec<blood_vsr.LogEntry> = Vec.with_capacity(log_len)
+        for _ in 0..log_len {
+            log.push(read_log_entry(body, pos)?)
+            pos += 40
+        }
+        blood_vsr.VsrMessage.DoViewChange { view, old_normal_view, op_num, commit_num, replica_id, log }
+    } else if msg_tag == VSR_TAG_START_VIEW {
+        let view: u64 = read_u64_checked(body, pos)?
+        let op_num: u64 = read_u64_checked(body, pos + 8)?
+        let commit_num: u64 = read_u64_checked(body, pos + 16)?
+        let log_len: u64 = read_u32_checked(body, pos + 24)?.to_u64()
+        pos += 28
+        if log_len > PEER_MAX_LOG_ENTRIES {
+            fail Error.BatchTooLarge
+        }
+        let log: Vec<blood_vsr.LogEntry> = Vec.with_capacity(log_len)
+        for _ in 0..log_len {
+            log.push(read_log_entry(body, pos)?)
+            pos += 40
+        }
+        blood_vsr.VsrMessage.StartView { view, op_num, commit_num, log }
+    } else if msg_tag == VSR_TAG_REQUEST_PREPARE {
+        let view: u64 = read_u64_checked(body, pos)?
+        let op: u64 = read_u64_checked(body, pos + 8)?
+        pos += 16
+        blood_vsr.VsrMessage.RequestPrepare { view, op }
+    } else {
+        fail Error.WireCorrupt
+    }
+
+    let payload_count: u64 = read_u32_checked(body, pos)?.to_u64()
+    pos += 4
+    if payload_count > PEER_MAX_ATTACHED_PAYLOADS {
+        fail Error.BatchTooLarge
+    }
+    let payloads: Vec<AttachedPayload> = Vec.with_capacity(payload_count)
+    for _ in 0..payload_count {
+        let client_id: u64 = read_u64_checked(body, pos)?
+        let request_num: u64 = read_u64_checked(body, pos + 8)?
+        let p_len: u64 = read_u32_checked(body, pos + 16)?.to_u64()
+        pos += 20
+        if p_len > PEER_MAX_PAYLOAD_BYTES {
+            fail Error.WirePayloadTooLarge
+        }
+        if body.len() - pos < p_len {
+            fail Error.WireTruncated
+        }
+        let raw: Vec<u8> = Vec.with_capacity(p_len)
+        for j in 0..p_len {
+            raw.push(body[pos + j])
+        }
+        pos += p_len
+        payloads.push(AttachedPayload { client_id, request_num, payload: raw })
+    }
+
+    // Strict trailing-byte rejection.
+    if pos != body.len() {
+        fail Error.WireCorrupt
+    }
+
+    PeerEnvelope {
+        from_replica,
+        to_replica,
+        seq,
+        session_id,
+        message,
+        payloads,
+    }
+}

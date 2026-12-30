@@ -152,12 +152,504 @@ test "accounts, transfers, account reply, and batch error wire codecs enforce ex
     assert (try decode_batch_errors(encode_batch_errors(over_errs))) == .Err(Error.WireCorrupt)
 }
 
-test "seeded fuzz: all wire decoders never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
-    let n: u64 = t.pick(128)
+test "TGB2 HMAC-SHA256 authenticated wire codec, domain separation, anti-replay, and ClusterStatusReply" {
+    let key_hex: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let key: [u8; 32] = parse_auth_key_hex(key_hex)?
+    let wrong_key: [u8; 32] = parse_auth_key_hex("ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+
+    // Invalid hex key lengths, non-hex chars, and all-zero 32-byte keys rejected (M1)
+    assert (try parse_auth_key_hex("0011")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_auth_key_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")) is .Err(Error.InvalidArgs(_))
+    assert (try parse_auth_key_hex("0000000000000000000000000000000000000000000000000000000000000000")) is .Err(Error.InvalidArgs(_))
+    // Uppercase A..F boundaries in parse_auth_key_hex
+    let upper_key: [u8; 32] = parse_auth_key_hex("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789")?
+    assert upper_key[0] == 0xABu8 && upper_key[1] == 0xCDu8 && upper_key[2] == 0xEFu8
+
+    // Valid C2S, S2C, P2P roundtrips
+    let c2s_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, b"hello", key, mut c2s_buf)?
+    let c2s_dec: AuthWireFrame = decode_auth_wire_frame(c2s_buf, AUTH_DIR_CLIENT_TO_SERVER, key)?
+    assert c2s_dec.op == OP_PING && c2s_dec.status == STATUS_OK && c2s_dec.direction == AUTH_DIR_CLIENT_TO_SERVER
+        && c2s_dec.seq == 1 && c2s_dec.payload == b"hello"
+
+    let s2c_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_SERVER_TO_CLIENT, 1, b"PONG", key, mut s2c_buf)?
+    let s2c_dec: AuthWireFrame = decode_auth_wire_frame(s2c_buf, AUTH_DIR_SERVER_TO_CLIENT, key)?
+    assert s2c_dec.payload == b"PONG"
+
+    let p2p_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_CLUSTER_STATUS, STATUS_OK, AUTH_DIR_PEER_TO_PEER, 9, b"peer", key, mut p2p_buf)?
+    assert decode_auth_wire_frame(p2p_buf, AUTH_DIR_PEER_TO_PEER, key)?.seq == 9
+
+    // Domain separation: C2S frame rejected when verified as S2C or P2P
+    assert (try decode_auth_wire_frame(c2s_buf, AUTH_DIR_SERVER_TO_CLIENT, key)) == .Err(Error.AuthFailed)
+    assert (try decode_auth_wire_frame(c2s_buf, AUTH_DIR_PEER_TO_PEER, key)) == .Err(Error.AuthFailed)
+
+    // Wrong key -> AuthFailed
+    assert (try decode_auth_wire_frame(c2s_buf, AUTH_DIR_CLIENT_TO_SERVER, wrong_key)) == .Err(Error.AuthFailed)
+
+    // Tampered header (seq), tampered payload, tampered MAC tag -> AuthFailed
+    let bad_seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_seq.push_bytes(c2s_buf)
+    let bs: [u8] = bad_seq.slice_mut(8, 9)
+    bs[0] = bs[0] ^ 0x01u8
+    assert (try decode_auth_wire_frame(bad_seq, AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.AuthFailed)
+
+    let bad_pay: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_pay.push_bytes(c2s_buf)
+    let bp: [u8] = bad_pay.slice_mut(WIRE2_HEADER_LEN, WIRE2_HEADER_LEN + 1)
+    bp[0] = bp[0] ^ 0x80u8
+    assert (try decode_auth_wire_frame(bad_pay, AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.AuthFailed)
+
+    let bad_tag: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_tag.push_bytes(c2s_buf)
+    let bt: [u8] = bad_tag.slice_mut(c2s_buf.len() - 1, c2s_buf.len())
+    bt[0] = bt[0] ^ 0x01u8
+    assert (try decode_auth_wire_frame(bad_tag, AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.AuthFailed)
+
+    // Unauthenticated TGBL frame (full AND exact 4-byte prefix) presented to TGB2 validator/decoder -> AuthFailed!
+    let tgbl: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_PING, STATUS_OK, [], mut tgbl)?
+    assert (try validate_auth_wire_header(b"TGB")) == .Err(Error.WireTruncated)
+    assert (try validate_auth_wire_header(b"TGBL")) == .Err(Error.AuthFailed)
+    assert (try validate_auth_wire_header(tgbl)) == .Err(Error.AuthFailed)
+    assert (try decode_auth_wire_frame(b"TGBL", AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.AuthFailed)
+    assert (try decode_auth_wire_frame(tgbl, AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.AuthFailed)
+
+    // TGB2 header truncation (< 20B), magic/version per-byte corruption, bad status, bad direction, max payload boundaries
+    assert (try validate_auth_wire_header(c2s_buf.view_range(0, WIRE2_HEADER_LEN - 1))) == .Err(Error.WireTruncated)
+    for pos in 0..5 {
+        let bh: std.bytes.Bytes = std.bytes.Bytes.new()
+        bh.push_bytes(c2s_buf.view_range(0, WIRE2_HEADER_LEN))
+        let sl: [u8] = bh.slice_mut(pos, pos + 1)
+        sl[0] = sl[0] ^ 0xFFu8
+        assert (try validate_auth_wire_header(bh)) == .Err(Error.WireCorrupt)
+    }
+    let bad_st2: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_st2.push_bytes(c2s_buf.view_range(0, WIRE2_HEADER_LEN))
+    let st2s: [u8] = bad_st2.slice_mut(6, 7)
+    st2s[0] = 2u8
+    assert (try validate_auth_wire_header(bad_st2)) == .Err(Error.WireCorrupt)
+    let bad_dir2: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_dir2.push_bytes(c2s_buf.view_range(0, WIRE2_HEADER_LEN))
+    let d2s: [u8] = bad_dir2.slice_mut(7, 8)
+    d2s[0] = 9u8
+    assert (try validate_auth_wire_header(bad_dir2)) == .Err(Error.AuthFailed)
+
+    // Exact WIRE_MAX_PAYLOAD accepted, WIRE_MAX_PAYLOAD + 1 rejected on validate & encode
+    let max_h2: std.bytes.Bytes = std.bytes.Bytes.new()
+    max_h2.push_bytes(c2s_buf.view_range(0, 16))
+    max_h2.push_u32_le(WIRE_MAX_PAYLOAD.to_u32())
+    assert validate_auth_wire_header(max_h2)? == WIRE_MAX_PAYLOAD
+    let over_h2: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_h2.push_bytes(c2s_buf.view_range(0, 16))
+    over_h2.push_u32_le((WIRE_MAX_PAYLOAD + 1).to_u32())
+    assert (try validate_auth_wire_header(over_h2)) == .Err(Error.WirePayloadTooLarge)
+
+    let tmp2: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert (try encode_auth_wire_frame(OP_PING, 2u8, AUTH_DIR_CLIENT_TO_SERVER, 1, [], key, mut tmp2)) == .Err(Error.WireCorrupt)
+    let big2: Vec<u8> = Vec.filled(WIRE_MAX_PAYLOAD, 0u8)
+    let out_big2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, big2, key, mut out_big2)?
+    big2.push(0u8)
+    assert (try encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, big2, key, mut tmp2)) == .Err(Error.WirePayloadTooLarge)
+
+    // TGB2 truncated frame (< total_len) and trailing byte (> total_len)
+    assert (try decode_auth_wire_frame(c2s_buf.view_range(0, c2s_buf.len() - 1), AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.WireTruncated)
+    let trail2: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail2.push_bytes(c2s_buf)
+    trail2.push_byte(0u8)
+    assert (try decode_auth_wire_frame(trail2, AUTH_DIR_CLIENT_TO_SERVER, key)) == .Err(Error.WireCorrupt)
+
+    // Anti-replay AuthSession rejects zero, duplicate, regressed seq, and exhausted MAX send seq
+    let sess: AuthSession = AuthSession.new()
+    assert (try sess.check_recv_seq(0)) == .Err(Error.AuthFailed)
+    sess.check_recv_seq(1)?
+    assert (try sess.check_recv_seq(1)) == .Err(Error.AuthFailed)
+    sess.check_recv_seq(5)?
+    assert (try sess.check_recv_seq(4)) == .Err(Error.AuthFailed)
+    assert sess.take_send_seq()? == 1 && sess.take_send_seq()? == 2
+    let max_sess: AuthSession = AuthSession { last_recv_seq: 0, next_send_seq: std.u64.MAX }
+    assert max_sess.take_send_seq()? == std.u64.MAX
+    assert (try max_sess.take_send_seq()) == .Err(Error.AuthFailed)
+
+    // ClusterStatusReply canonical 64-byte codec (including status_tag == 2 Recovering & > 64B reject)
+    let st: ClusterStatusReply = ClusterStatusReply {
+        replica_id: 2,
+        view: 7,
+        status_tag: replica_status_to_tag(blood_vsr.ReplicaStatus.Recovering),
+        op_num: 42,
+        commit_num: 40,
+        applied_op: 39,
+        account_count: 100,
+        primary_id: 1,
+    }
+    let st_raw: Vec<u8> = encode_cluster_status(st)
+    assert st_raw.len() == CLUSTER_STATUS_PAYLOAD_LEN
+    assert decode_cluster_status(st_raw)? == st
+    let st_long: Vec<u8> = st_raw.clone()
+    st_long.push(0u8)
+    assert (try decode_cluster_status(st_long)) == .Err(Error.WireCorrupt)
+    assert (try decode_cluster_status(st_raw[0..63])) == .Err(Error.WireTruncated)
+    assert status_tag_name(0u8) == "Normal" && status_tag_name(1u8) == "ViewChange" && status_tag_name(2u8) == "Recovering" && status_tag_name(3u8) == "Unknown"
+    let bad_tag_st: Vec<u8> = st_raw.clone()
+    bad_tag_st[16] = 3u8
+    assert (try decode_cluster_status(bad_tag_st)) == .Err(Error.WireCorrupt)
+    let bad_res_st: Vec<u8> = st_raw.clone()
+    bad_res_st[20] = 1u8
+    assert (try decode_cluster_status(bad_res_st)) == .Err(Error.WireCorrupt)
+}
+
+test "TBPR peer-to-peer VSR wire codec roundtrips all 7 VsrMessage variants with CRC-32 and HMAC-SHA256" {
+    let key: [u8; 32] = parse_auth_key_hex("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf")?
+    let wrong_key: [u8; 32] = parse_auth_key_hex("00a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf")?
+    let entry1: blood_vsr.LogEntry = blood_vsr.LogEntry {
+        op: 1,
+        view: 0,
+        client_id: 1001,
+        request_num: 1,
+        payload_hash: 0xDEAD_BEEF_CAFE_BABEu64,
+    }
+    let entry2: blood_vsr.LogEntry = blood_vsr.LogEntry {
+        op: 2,
+        view: 1,
+        client_id: 1001,
+        request_num: 2,
+        payload_hash: 0x1234_5678_9ABC_DEF0u64,
+    }
+
+    let cases: Vec<PeerEnvelope> = [
+        PeerEnvelope {
+            from_replica: 0,
+            to_replica: 1,
+            seq: 1,
+            session_id: 0x0001_0000_0000_0001u64,
+            message: blood_vsr.VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: entry1 },
+            payloads: [AttachedPayload { client_id: 1001, request_num: 1, payload: b"prepare-payload" }],
+        },
+        PeerEnvelope {
+            seq: 2,
+            session_id: 0x0002_0000_0000_0001u64,
+            ..PeerEnvelope.plain(blood_vsr.Envelope {
+                from: 1,
+                to: 0,
+                msg: blood_vsr.VsrMessage.PrepareOk { view: 0, op: 1, replica_id: 1 },
+            })
+        },
+        PeerEnvelope {
+            seq: 3,
+            session_id: 0x0001_0000_0000_0002u64,
+            ..PeerEnvelope.plain(blood_vsr.Envelope {
+                from: 0,
+                to: 2,
+                msg: blood_vsr.VsrMessage.Commit { view: 0, commit: 1 },
+            })
+        },
+        PeerEnvelope.plain(blood_vsr.Envelope {
+            from: 1,
+            to: 2,
+            msg: blood_vsr.VsrMessage.StartViewChange { view: 1, replica_id: 1 },
+        }),
+        PeerEnvelope {
+            from_replica: 2,
+            to_replica: 1,
+            seq: 7,
+            session_id: 0x0003_0000_0000_0009u64,
+            message: blood_vsr.VsrMessage.DoViewChange {
+                view: 1,
+                old_normal_view: 0,
+                op_num: 2,
+                commit_num: 1,
+                replica_id: 2,
+                log: [entry1, entry2],
+            },
+            payloads: [
+                AttachedPayload { client_id: 1001, request_num: 1, payload: b"p1" },
+                AttachedPayload { client_id: 1001, request_num: 2, payload: b"p2" },
+            ],
+        },
+        PeerEnvelope {
+            from_replica: 1,
+            to_replica: 2,
+            seq: 8,
+            session_id: 0x0002_0000_0000_000Au64,
+            message: blood_vsr.VsrMessage.StartView {
+                view: 1,
+                op_num: 2,
+                commit_num: 2,
+                log: [entry1, entry2],
+            },
+            payloads: [AttachedPayload { client_id: 1001, request_num: 2, payload: b"sv-pay" }],
+        },
+        PeerEnvelope.plain(blood_vsr.Envelope {
+            from: 2,
+            to: 0,
+            msg: blood_vsr.VsrMessage.RequestPrepare { view: 0, op: 2 },
+        }),
+    ]
+
+    for i in 0..cases.len() {
+        // Unauthenticated CRC-32 mode
+        let raw_open: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_peer_envelope(cases[i], .None, mut raw_open)?
+        let dec_open: PeerEnvelope = decode_peer_envelope(raw_open, .None)?
+        assert dec_open == cases[i]
+        // Unauthenticated frame rejected when peer auth is required
+        assert (try decode_peer_envelope(raw_open, .Some(key))) == .Err(Error.AuthFailed)
+
+        // Authenticated CRC-32 + HMAC-SHA256 mode
+        let raw_auth: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_peer_envelope(cases[i], .Some(key), mut raw_auth)?
+        let dec_auth: PeerEnvelope = decode_peer_envelope(raw_auth, .Some(key))?
+        assert dec_auth == cases[i]
+        // Authenticated frame rejected when wrong key or auth disabled
+        assert (try decode_peer_envelope(raw_auth, .Some(wrong_key))) == .Err(Error.AuthFailed)
+        assert (try decode_peer_envelope(raw_auth, .None)) == .Err(Error.AuthFailed)
+    }
+
+    // Trailing byte, CRC flip, and HMAC tag flip rejections
+    let sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_peer_envelope(cases[0], .None, mut sample)?
+    let with_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_tail.push_bytes(sample)
+    with_tail.push_byte(0u8)
+    assert (try decode_peer_envelope(with_tail, .None)) == .Err(Error.WireCorrupt)
+
+    let bad_crc: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_crc.push_bytes(sample)
+    let cs: [u8] = bad_crc.slice_mut(sample.len() - 1, sample.len())
+    cs[0] = cs[0] ^ 0xFFu8
+    assert (try decode_peer_envelope(bad_crc, .None)) == .Err(Error.WireChecksumMismatch)
+
+    let auth_sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_peer_envelope(cases[0], .Some(key), mut auth_sample)?
+    let bad_mac: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_mac.push_bytes(auth_sample)
+    let ms: [u8] = bad_mac.slice_mut(auth_sample.len() - 1, auth_sample.len())
+    ms[0] = ms[0] ^ 0x01u8
+    assert (try decode_peer_envelope(bad_mac, .Some(key))) == .Err(Error.AuthFailed)
+
+    // Exhaustive TBPR header validation: magic/version per-byte, reserved bytes 6 & 7, bad flags, auth mismatch, body_len limits
+    assert (try validate_peer_header(sample.view_range(0, PEER_HEADER_LEN - 1), false)) == .Err(Error.WireTruncated)
+    for pos in 0..5 {
+        let bh: std.bytes.Bytes = std.bytes.Bytes.new()
+        bh.push_bytes(sample.view_range(0, PEER_HEADER_LEN))
+        let bs: [u8] = bh.slice_mut(pos, pos + 1)
+        bs[0] = bs[0] ^ 0xFFu8
+        assert (try validate_peer_header(bh, false)) == .Err(Error.WireCorrupt)
+    }
+    for rpos in 6..8 {
+        let bh: std.bytes.Bytes = std.bytes.Bytes.new()
+        bh.push_bytes(sample.view_range(0, PEER_HEADER_LEN))
+        let bs: [u8] = bh.slice_mut(rpos, rpos + 1)
+        bs[0] = 1u8
+        assert (try validate_peer_header(bh, false)) == .Err(Error.WireCorrupt)
+    }
+    let bad_fl: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_fl.push_bytes(sample.view_range(0, PEER_HEADER_LEN))
+    let fls: [u8] = bad_fl.slice_mut(5, 6)
+    fls[0] = 2u8
+    assert (try validate_peer_header(bad_fl, false)) == .Err(Error.WireCorrupt)
+    assert (try validate_peer_header(sample.view_range(0, PEER_HEADER_LEN), true)) == .Err(Error.AuthFailed)
+    assert (try validate_peer_header(auth_sample.view_range(0, PEER_HEADER_LEN), false)) == .Err(Error.AuthFailed)
+
+    let max_bh: std.bytes.Bytes = std.bytes.Bytes.new()
+    max_bh.push_bytes(sample.view_range(0, 8))
+    max_bh.push_u32_le(PEER_MAX_BODY.to_u32())
+    assert validate_peer_header(max_bh, false)?.body_len == PEER_MAX_BODY
+    let over_bh: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_bh.push_bytes(sample.view_range(0, 8))
+    over_bh.push_u32_le((PEER_MAX_BODY + 1).to_u32())
+    assert (try validate_peer_header(over_bh, false)) == .Err(Error.WirePayloadTooLarge)
+
+    // Truncated TBPR frame (< hdr.total_len)
+    assert (try decode_peer_envelope(sample.view_range(0, sample.len() - 1), .None)) == .Err(Error.WireTruncated)
+
+    // Helper to wrap raw body into a valid-CRC unauthenticated TBPR frame for decoder boundary tests
+    let wrap_raw_tbpr: fn([u8]) -> Vec<u8> = |raw_body: [u8]| {
+        let f: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PEER_HEADER_LEN + raw_body.len() + 4)
+        f.push_bytes(PEER_MAGIC)
+        f.push_byte(PEER_VERSION)
+        f.push_byte(PEER_FLAG_NONE)
+        f.push_byte(0u8)
+        f.push_byte(0u8)
+        f.push_u32_le(raw_body.len().to_u32())
+        f.push_bytes(raw_body)
+        let crc: u32 = blood_ledger.crc32_ieee(f)
+        f.push_u32_le(crc)
+        std.bytes.Bytes.into_vec(move f)
+    }
+
+    // Body < 33B -> WireTruncated; exact 33B unknown tag -> WireCorrupt; truncated Prepare -> WireTruncated
+    assert (try decode_peer_envelope(wrap_raw_tbpr(Vec.filled(32, 0u8)), .None)) == .Err(Error.WireTruncated)
+    assert (try decode_peer_envelope(wrap_raw_tbpr(Vec.filled(33, 0u8)), .None)) == .Err(Error.WireCorrupt)
+    let trunc_prep: Vec<u8> = Vec.filled(33 + 24 + 39, 0u8)
+    trunc_prep[32] = VSR_TAG_PREPARE
+    assert (try decode_peer_envelope(wrap_raw_tbpr(trunc_prep), .None)) == .Err(Error.WireTruncated)
+    let trunc_u64: Vec<u8> = Vec.filled(33 + 7, 0u8)
+    trunc_u64[32] = VSR_TAG_COMMIT
+    assert (try decode_peer_envelope(wrap_raw_tbpr(trunc_u64), .None)) == .Err(Error.WireTruncated)
+    let trunc_u32: Vec<u8> = Vec.filled(33 + 16 + 3, 0u8)
+    trunc_u32[32] = VSR_TAG_COMMIT
+    assert (try decode_peer_envelope(wrap_raw_tbpr(trunc_u32), .None)) == .Err(Error.WireTruncated)
+
+    // Trailing byte INSIDE valid CRC body -> WireCorrupt!
+    let extra_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra_body.push_bytes(sample.view_range(PEER_HEADER_LEN, sample.len() - 4))
+    extra_body.push_byte(0u8)
+    assert (try decode_peer_envelope(wrap_raw_tbpr(extra_body), .None)) == .Err(Error.WireCorrupt)
+
+    // DoViewChange & StartView log_len boundaries (exact PEER_MAX_LOG_ENTRIES succeeds, +1 fails BatchTooLarge; truncated log fails WireTruncated)
+    let max_log: Vec<blood_vsr.LogEntry> = Vec.filled(PEER_MAX_LOG_ENTRIES, entry1)
+    let tmp_p: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: PEER_MAX_LOG_ENTRIES, commit_num: 0, replica_id: 0, log: max_log.clone() },
+        payloads: [],
+    }, .None, mut tmp_p)?
+    assert decode_peer_envelope(tmp_p, .None)?.from_replica == 0
+    tmp_p.clear()
+    encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.StartView { view: 1, op_num: PEER_MAX_LOG_ENTRIES, commit_num: 0, log: max_log.clone() },
+        payloads: [],
+    }, .None, mut tmp_p)?
+    assert decode_peer_envelope(tmp_p, .None)?.from_replica == 0
+
+    let over_log: Vec<blood_vsr.LogEntry> = max_log.clone()
+    over_log.push(entry1)
+    assert (try encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: over_log.len(), commit_num: 0, replica_id: 0, log: over_log.clone() },
+        payloads: [],
+    }, .None, mut tmp_p)) == .Err(Error.BatchTooLarge)
+    assert (try encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.StartView { view: 1, op_num: over_log.len(), commit_num: 0, log: over_log },
+        payloads: [],
+    }, .None, mut tmp_p)) == .Err(Error.BatchTooLarge)
+
+    // Decoder DoViewChange / StartView forged log_len > PEER_MAX_LOG_ENTRIES -> BatchTooLarge, truncated log -> WireTruncated
+    let dvc_over: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { dvc_over.push_byte(0u8) }
+    dvc_over.push_byte(VSR_TAG_DO_VIEW_CHANGE)
+    for _ in 0..5 { dvc_over.push_u64_le(0) }
+    dvc_over.push_u32_le((PEER_MAX_LOG_ENTRIES + 1).to_u32())
+    assert (try decode_peer_envelope(wrap_raw_tbpr(dvc_over), .None)) == .Err(Error.BatchTooLarge)
+    let dvc_trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { dvc_trunc.push_byte(0u8) }
+    dvc_trunc.push_byte(VSR_TAG_DO_VIEW_CHANGE)
+    for _ in 0..5 { dvc_trunc.push_u64_le(0) }
+    dvc_trunc.push_u32_le(1u32)
+    assert (try decode_peer_envelope(wrap_raw_tbpr(dvc_trunc), .None)) == .Err(Error.WireTruncated)
+
+    let sv_over: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { sv_over.push_byte(0u8) }
+    sv_over.push_byte(VSR_TAG_START_VIEW)
+    for _ in 0..3 { sv_over.push_u64_le(0) }
+    sv_over.push_u32_le((PEER_MAX_LOG_ENTRIES + 1).to_u32())
+    assert (try decode_peer_envelope(wrap_raw_tbpr(sv_over), .None)) == .Err(Error.BatchTooLarge)
+    let sv_trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { sv_trunc.push_byte(0u8) }
+    sv_trunc.push_byte(VSR_TAG_START_VIEW)
+    for _ in 0..3 { sv_trunc.push_u64_le(0) }
+    sv_trunc.push_u32_le(1u32)
+    assert (try decode_peer_envelope(wrap_raw_tbpr(sv_trunc), .None)) == .Err(Error.WireTruncated)
+
+    // Attached payload count & byte limits (exact PEER_MAX_ATTACHED_PAYLOADS succeeds, +1 fails BatchTooLarge; oversized payload fails WirePayloadTooLarge)
+    let max_aps: Vec<AttachedPayload> = Vec.filled(PEER_MAX_ATTACHED_PAYLOADS, AttachedPayload { client_id: 1, request_num: 1, payload: [] })
+    tmp_p.clear()
+    encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+        payloads: max_aps.clone(),
+    }, .None, mut tmp_p)?
+    assert decode_peer_envelope(tmp_p, .None)?.payloads.len() == PEER_MAX_ATTACHED_PAYLOADS
+    let over_aps: Vec<AttachedPayload> = max_aps
+    over_aps.push(AttachedPayload { client_id: 1, request_num: 2, payload: [] })
+    assert (try encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+        payloads: over_aps,
+    }, .None, mut tmp_p)) == .Err(Error.BatchTooLarge)
+
+    // Decoder forged payload_count > PEER_MAX_ATTACHED_PAYLOADS -> BatchTooLarge; forged p_len > PEER_MAX_PAYLOAD_BYTES -> WirePayloadTooLarge; truncated payload -> WireTruncated
+    let pay_over_cnt: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { pay_over_cnt.push_byte(0u8) }
+    pay_over_cnt.push_byte(VSR_TAG_COMMIT)
+    pay_over_cnt.push_u64_le(0)
+    pay_over_cnt.push_u64_le(0)
+    pay_over_cnt.push_u32_le((PEER_MAX_ATTACHED_PAYLOADS + 1).to_u32())
+    assert (try decode_peer_envelope(wrap_raw_tbpr(pay_over_cnt), .None)) == .Err(Error.BatchTooLarge)
+
+    let pay_over_len: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { pay_over_len.push_byte(0u8) }
+    pay_over_len.push_byte(VSR_TAG_COMMIT)
+    pay_over_len.push_u64_le(0)
+    pay_over_len.push_u64_le(0)
+    pay_over_len.push_u32_le(1u32)
+    pay_over_len.push_u64_le(1)
+    pay_over_len.push_u64_le(1)
+    pay_over_len.push_u32_le((PEER_MAX_PAYLOAD_BYTES + 1).to_u32())
+    assert (try decode_peer_envelope(wrap_raw_tbpr(pay_over_len), .None)) == .Err(Error.WirePayloadTooLarge)
+
+    let pay_trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..32 { pay_trunc.push_byte(0u8) }
+    pay_trunc.push_byte(VSR_TAG_COMMIT)
+    pay_trunc.push_u64_le(0)
+    pay_trunc.push_u64_le(0)
+    pay_trunc.push_u32_le(1u32)
+    pay_trunc.push_u64_le(1)
+    pay_trunc.push_u64_le(1)
+    pay_trunc.push_u32_le(10u32)
+    pay_trunc.push_bytes(b"12345")
+    assert (try decode_peer_envelope(wrap_raw_tbpr(pay_trunc), .None)) == .Err(Error.WireTruncated)
+
+    // Encode oversized body (> PEER_MAX_BODY) and exact PEER_MAX_BODY boundary
+    let exact_pay_len: u64 = PEER_MAX_BODY - 33 - 16 - 4 - 20
+    let exact_env: PeerEnvelope = PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+        payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: Vec.filled(exact_pay_len, 0x41u8) }],
+    }
+    tmp_p.clear()
+    encode_peer_envelope(exact_env, .None, mut tmp_p)?
+    assert decode_peer_envelope(tmp_p, .None)?.payloads[0].payload.len() == exact_pay_len
+    let over_body_env: PeerEnvelope = PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+        payloads: [AttachedPayload { client_id: 1, request_num: 1, payload: Vec.filled(exact_pay_len + 1, 0x41u8) }],
+    }
+    assert (try encode_peer_envelope(over_body_env, .None, mut tmp_p)) == .Err(Error.WirePayloadTooLarge)
+
+    // Encode two payloads whose sum exceeds PEER_MAX_PAYLOAD_BYTES
+    let half_plus: Vec<u8> = Vec.filled(PEER_MAX_PAYLOAD_BYTES / 2 + 1, 0u8)
+    assert (try encode_peer_envelope(PeerEnvelope {
+        from_replica: 0, to_replica: 1, seq: 1, session_id: 1,
+        message: blood_vsr.VsrMessage.Commit { view: 0, commit: 0 },
+        payloads: [
+            AttachedPayload { client_id: 1, request_num: 1, payload: half_plus.clone() },
+            AttachedPayload { client_id: 1, request_num: 2, payload: half_plus },
+        ],
+    }, .None, mut tmp_p)) == .Err(Error.WirePayloadTooLarge)
+}
+
+test "seeded fuzz: all wire, TGB2 auth, TBPR peer, and ClusterOp decoders never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let key: [u8; 32] = [0x42u8; 32]
+    let n: u64 = t.pick(256)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     for _ in 0..n { buf.push_byte(t.pick(256).to_u8()) }
     let _ = try validate_wire_header(buf)
     let _ = try decode_wire_frame(buf)
+    let _ = try validate_auth_wire_header(buf)
+    let _ = try decode_auth_wire_frame(buf, AUTH_DIR_CLIENT_TO_SERVER, key)
+    let _ = try decode_auth_wire_frame(buf, AUTH_DIR_SERVER_TO_CLIENT, key)
+    let _ = try decode_cluster_status(buf)
+    let _ = try validate_peer_header(buf, false)
+    let _ = try validate_peer_header(buf, true)
+    let _ = try decode_peer_envelope(buf, .None)
+    let _ = try decode_peer_envelope(buf, .Some(key))
+    let _ = try decode_vsr_checkpoint(buf)
     let _ = try decode_accounts_payload(buf)
     let _ = try decode_transfers_payload(buf)
     let _ = try decode_account_reply(buf)

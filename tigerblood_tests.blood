@@ -1199,3 +1199,703 @@ test "Hardening 5 & 6: missing WAL suffix and transfer ID or pending state diver
     cluster.nodes[1].ledger = forged_p
     assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
 }
+
+// =============================================================================
+// 4. v0.3.0 Concurrent PollServer, TGB2 Auth, and Live 3-Node Real-TCP VSR Cluster Tests
+// =============================================================================
+
+priv fn nb_try_recv_frame(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    auth_key: Option<[u8; 32]>,
+) -> Option<WireFrame> needs { std.sys.Net } fails { Error } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 16_384) {
+            .Ok(got) => {
+                if got == 0 {
+                    break
+                }
+            }
+            .Err(ioe) => {
+                if ioe.kind == std.sys.IoKind.WouldBlock {
+                    break
+                }
+                fail Error.Io("$ioe")
+            }
+        }
+    }
+    match auth_key {
+        .None => {
+            if rx.len() < WIRE_HEADER_LEN {
+                return .None
+            }
+            let pay_len: u64 = validate_wire_header(rx.view_range(0, WIRE_HEADER_LEN))?
+            let total: u64 = WIRE_HEADER_LEN + pay_len + WIRE_TRAILER_LEN
+            if rx.len() < total {
+                return .None
+            }
+            let f: WireFrame = decode_wire_frame(rx.view_range(0, total))?
+            rx.consume(total)
+            .Some(f)
+        }
+        .Some(key) => {
+            if rx.len() < WIRE2_HEADER_LEN {
+                return .None
+            }
+            let pay_len: u64 = validate_auth_wire_header(rx.view_range(0, WIRE2_HEADER_LEN))?
+            let total: u64 = WIRE2_HEADER_LEN + pay_len + WIRE2_TAG_LEN
+            if rx.len() < total {
+                return .None
+            }
+            let f2: AuthWireFrame = decode_auth_wire_frame(
+                rx.view_range(0, total),
+                AUTH_DIR_SERVER_TO_CLIENT,
+                key,
+            )?
+            rx.consume(total)
+            .Some(WireFrame { op: f2.op, status: f2.status, payload: f2.payload })
+        }
+    }
+}
+
+priv fn nb_send_client_req(
+    fd: std.os.Fd,
+    mut sess: AuthSession,
+    auth_key: Option<[u8; 32]>,
+    op: u8,
+    payload: [u8],
+) needs { std.sys.Net } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 64)
+    match auth_key {
+        .None => encode_wire_frame(op, STATUS_OK, payload, mut out)?
+        .Some(key) => {
+            let seq: u64 = sess.take_send_seq()?
+            encode_auth_wire_frame(op, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, seq, payload, key, mut out)?
+        }
+    }
+    let off: u64 = 0
+    while off < out.len() {
+        match try std.sys.Net.send_from(fd, out, off) {
+            .Ok(n) => { off += n }
+            .Err(ioe) => {
+                if ioe.kind != std.sys.IoKind.WouldBlock {
+                    fail Error.Io("$ioe")
+                }
+            }
+        }
+    }
+}
+
+priv linear struct TestNbClient {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    sess: AuthSession
+    done: bool
+}
+
+priv fn close_nb_clients(move cs: Vec<TestNbClient>) needs { std.sys.Net } {
+    for c in move cs {
+        let TestNbClient { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn nb_client_try_recv(
+    mut c: TestNbClient,
+    auth_key: Option<[u8; 32]>,
+) -> Option<WireFrame> needs { std.sys.Net } fails { Error } {
+    nb_try_recv_frame(c.fd, mut c.rx, auth_key)?
+}
+
+test "OP_EXPIRE_PENDING is idempotent with zero WAL bloat when no open holds exist" {
+    provide { std.sys.MemFs } {
+        let store: WalStore = WalStore.open("/expire-idemp.wal", std.os.SyncMode.Stable)?
+        defer store.close_quiet()
+
+        let a1: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+        )
+        let a2: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+        )
+        let _ = handle_wire_request(
+            mut store,
+            WireFrame { op: OP_CREATE_ACCOUNTS, status: STATUS_OK, payload: encode_accounts_payload([a1, a2])? },
+        )?
+        let wal_before: u64 = store.wal_bytes()
+        let ts_before: u64 = store.last_timestamp()?
+
+        // Repeated OP_EXPIRE_PENDING with no open pending holds writes ZERO WAL bytes!
+        for _ in 0..5 {
+            let r: WireFrame = handle_wire_request(
+                mut store,
+                WireFrame { op: OP_EXPIRE_PENDING, status: STATUS_OK, payload: [] },
+            )?
+            assert wire_load_u64_le(r.payload, 0) == 0
+        }
+        assert store.wal_bytes() == wal_before && store.last_timestamp()? == ts_before
+
+        // Create a pending hold with timeout=1 -> OP_EXPIRE_PENDING expires it, then subsequent calls append 0 bytes!
+        let hold: blood_ledger.Transfer = blood_ledger.Transfer {
+            flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+            timeout: 1,
+            ..blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(50), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+                blood_ledger.U128.from_u64(500), 840u32, 1u16, 0,
+            )
+        }
+        let _ = handle_wire_request(
+            mut store,
+            WireFrame { op: OP_POST_TRANSFERS, status: STATUS_OK, payload: encode_transfers_payload([hold])? },
+        )?
+        let r_exp: WireFrame = handle_wire_request(
+            mut store,
+            WireFrame { op: OP_EXPIRE_PENDING, status: STATUS_OK, payload: [] },
+        )?
+        assert wire_load_u64_le(r_exp.payload, 0) == 1
+        let wal_after_exp: u64 = store.wal_bytes()
+        let r_again: WireFrame = handle_wire_request(
+            mut store,
+            WireFrame { op: OP_EXPIRE_PENDING, status: STATUS_OK, payload: [] },
+        )?
+        assert wire_load_u64_le(r_again.payload, 0) == 0
+        assert store.wal_bytes() == wal_after_exp
+    }
+}
+
+test "PollServer real-TCP: 8 concurrent clients succeed immediately while slowloris is evicted on idle timeout" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_poll_concurrent_slowloris_test()?
+    }
+}
+
+priv fn run_poll_concurrent_slowloris_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal_path: str = "${tmp.path()}/poll_concurrent.wal"
+    let store: WalStore = WalStore.open(wal_path, std.os.SyncMode.Ordered)?
+    defer store.close_quiet()
+
+    let cfg: PollServerConfig = PollServerConfig {
+        max_clients: 16,
+        idle_timeout_ms: 80,
+        max_requests_per_conn: 16,
+        auth_key: .None,
+    }
+    let srv: PollServer = PollServer.bind(0u16, cfg)?
+    defer srv.close_quiet()
+    let port: u16 = srv.port()
+
+    // Connect 1 slowloris client that sends ONLY 4 partial header bytes and stalls forever!
+    let slow_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail Error.Io("$e")
+    }
+    defer std.sys.Net.close_quiet(move slow_fd)
+    std.sys.Net.set_nonblocking(slow_fd, true) catch { e => fail Error.Io("$e") }
+    std.sys.Net.send(slow_fd, b"TGBL") catch { e => fail Error.Io("$e") }
+
+    // Connect 8 concurrent active clients over real loopback TCP!
+    let clients: Vec<TestNbClient> = Vec.with_capacity(8)
+    defer close_nb_clients(move clients)
+    for _ in 0..8 {
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => fail Error.Io("$e")
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail Error.Io("$e") }
+        }
+        let sess: AuthSession = AuthSession.new()
+        nb_send_client_req(fd, mut sess, .None, OP_PING, []) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail e }
+        }
+        clients.push(TestNbClient {
+            fd: move fd,
+            rx: std.bytes.Bytes.with_capacity(128),
+            sess,
+            done: false,
+        })
+    }
+
+    // Step PollServer: ALL 8 concurrent active clients MUST finish quickly even while slowloris sits open!
+    let completed: u64 = 0
+    let t_start: u64 = std.sys.Clock.now()
+    for _ in 0..200 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        for i in 0..clients.len() {
+            if !clients[i].done {
+                if nb_client_try_recv(mut clients[i], .None)? is .Some(reply) {
+                    assert reply.op == OP_PING && reply.status == STATUS_OK && reply.payload == b"PONG"
+                    clients[i].done = true
+                    completed += 1
+                }
+            }
+        }
+        if completed == 8 {
+            break
+        }
+    }
+    let active_elapsed_ms: u64 = (std.sys.Clock.now() - t_start) / 1_000_000
+    assert completed == 8
+    assert srv.total_requests() == 8
+    assert active_elapsed_ms < 2_000
+
+    // Close all 8 active clients now so only the slowloris remains open
+    while !clients.is_empty() {
+        match try clients.pop() {
+            .Ok(c) => {
+                let TestNbClient { fd, .. } = move c
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => break
+        }
+    }
+
+    // Now wait/step past idle_timeout_ms (80ms) -> slowloris MUST be evicted cleanly!
+    let evict_deadline: u64 = std.sys.Clock.now() + 1_500_000_000
+    while poll_server_total_evicted(srv) == 0 && std.sys.Clock.now() < evict_deadline {
+        let _ = srv.step_once(mut store, 10_000_000)?
+    }
+    assert poll_server_total_evicted(srv) >= 1
+    assert poll_server_active_clients(srv) == 0
+}
+
+test "PollServer real-TCP TGB2 HMAC-SHA256 mode: valid auth succeeds; unauth TGBL, bad MAC, and replay seq fail closed" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_poll_auth_test()?
+    }
+}
+
+priv fn run_poll_auth_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal_path: str = "${tmp.path()}/poll_auth.wal"
+    let store: WalStore = WalStore.open(wal_path, std.os.SyncMode.Ordered)?
+    defer store.close_quiet()
+
+    let key: [u8; 32] = parse_auth_key_hex("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")?
+    let wrong_key: [u8; 32] = parse_auth_key_hex("ff1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")?
+    let srv: PollServer = PollServer.bind(
+        0u16,
+        PollServerConfig { idle_timeout_ms: 500, auth_key: .Some(key) },
+    )?
+    defer srv.close_quiet()
+    let port: u16 = srv.port()
+
+    // 1. Valid TGB2 session: seq 1 (PING) + seq 2 (OP_CLUSTER_STATUS) both succeed, then replay seq 2 fails ERR_AUTH_FAILED!
+    let c_ok: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail Error.Io("$e")
+    }
+    defer std.sys.Net.close_quiet(move c_ok)
+    std.sys.Net.set_nonblocking(c_ok, true) catch { e => fail Error.Io("$e") }
+    let ok_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok_sess: AuthSession = AuthSession.new()
+
+    nb_send_client_req(c_ok, mut ok_sess, .Some(key), OP_PING, [])?
+    let got1: Option<WireFrame> = .None
+    for _ in 0..100 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        got1 = nb_try_recv_frame(c_ok, mut ok_rx, .Some(key))?
+        if got1.is_some() { break }
+    }
+    let f1: WireFrame = got1 ?? fail Error.WireTruncated
+    assert f1.op == OP_PING && f1.status == STATUS_OK && f1.payload == b"PONG"
+
+    // Send seq 2 (OP_CLUSTER_STATUS)
+    nb_send_client_req(c_ok, mut ok_sess, .Some(key), OP_CLUSTER_STATUS, [])?
+    let got2: Option<WireFrame> = .None
+    for _ in 0..100 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        got2 = nb_try_recv_frame(c_ok, mut ok_rx, .Some(key))?
+        if got2.is_some() { break }
+    }
+    let f2: WireFrame = got2 ?? fail Error.WireTruncated
+    assert f2.op == OP_CLUSTER_STATUS && f2.status == STATUS_OK
+    let st2: ClusterStatusReply = decode_cluster_status(f2.payload)?
+    assert st2.replica_id == 0 && st2.view == 0 && st2.status_tag == 0u8
+
+    // Replay seq 2 -> server MUST reject with ERR_AUTH_FAILED and close connection!
+    let replay_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(OP_PING, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 2, [], key, mut replay_buf)?
+    std.sys.Net.send(c_ok, replay_buf) catch { e => fail Error.Io("$e") }
+    let got_rep: Option<WireFrame> = .None
+    for _ in 0..100 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        got_rep = nb_try_recv_frame(c_ok, mut ok_rx, .Some(key))?
+        if got_rep.is_some() { break }
+    }
+    let frep: WireFrame = got_rep ?? fail Error.WireTruncated
+    assert frep.op == 0u8 && frep.status == STATUS_ERR && frep.payload == b"ERR_AUTH_FAILED"
+
+    // 2. Unauthenticated TGBL frame sent to auth-enabled server -> ERR_AUTH_FAILED with op=0u8 (L1)!
+    let c_unauth: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail Error.Io("$e")
+    }
+    defer std.sys.Net.close_quiet(move c_unauth)
+    std.sys.Net.set_nonblocking(c_unauth, true) catch { e => fail Error.Io("$e") }
+    let unauth_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tgbl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_wire_frame(OP_PING, STATUS_OK, [], mut tgbl_buf)?
+    std.sys.Net.send(c_unauth, tgbl_buf) catch { e => fail Error.Io("$e") }
+    let got_u: Option<WireFrame> = .None
+    for _ in 0..100 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        got_u = nb_try_recv_frame(c_unauth, mut unauth_rx, .Some(key))?
+        if got_u.is_some() { break }
+    }
+    let fu: WireFrame = got_u ?? fail Error.WireTruncated
+    assert fu.op == 0u8 && fu.status == STATUS_ERR && fu.payload == b"ERR_AUTH_FAILED"
+
+    // 3. Wrong HMAC key with attacker op=0xAB -> ERR_AUTH_FAILED with fixed op=0u8 (L1)!
+    let c_badk: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail Error.Io("$e")
+    }
+    defer std.sys.Net.close_quiet(move c_badk)
+    std.sys.Net.set_nonblocking(c_badk, true) catch { e => fail Error.Io("$e") }
+    let badk_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let badk_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_auth_wire_frame(0xABu8, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, 1, [], wrong_key, mut badk_buf)?
+    std.sys.Net.send(c_badk, badk_buf) catch { e => fail Error.Io("$e") }
+    let got_bk: Option<WireFrame> = .None
+    for _ in 0..100 {
+        let _ = srv.step_once(mut store, 2_000_000)?
+        got_bk = nb_try_recv_frame(c_badk, mut badk_rx, .Some(key))?
+        if got_bk.is_some() { break }
+    }
+    let fbk: WireFrame = got_bk ?? fail Error.WireTruncated
+    assert fbk.op == 0u8 && fbk.status == STATUS_ERR && fbk.payload == b"ERR_AUTH_FAILED"
+}
+
+priv fn step_three_nodes_until_reply(
+    mut n0: LiveClusterNode,
+    mut n1: LiveClusterNode,
+    mut n2: LiveClusterNode,
+    cli_fd: std.os.Fd,
+    mut cli_rx: std.bytes.Bytes,
+    auth_key: Option<[u8; 32]>,
+    max_iters: u64,
+) -> WireFrame needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for _ in 0..max_iters {
+        n0.step_once(1_000_000)?
+        n1.step_once(1_000_000)?
+        n2.step_once(1_000_000)?
+        if nb_try_recv_frame(cli_fd, mut cli_rx, auth_key)? is .Some(reply) {
+            return reply
+        }
+    }
+    fail Error.ClusterTimeout
+}
+
+priv fn step_two_nodes_until_reply(
+    mut n1: LiveClusterNode,
+    mut n2: LiveClusterNode,
+    cli_fd: std.os.Fd,
+    mut cli_rx: std.bytes.Bytes,
+    auth_key: Option<[u8; 32]>,
+    max_iters: u64,
+) -> WireFrame needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for _ in 0..max_iters {
+        n1.step_once(1_000_000)?
+        n2.step_once(1_000_000)?
+        if nb_try_recv_frame(cli_fd, mut cli_rx, auth_key)? is .Some(reply) {
+            return reply
+        }
+    }
+    fail Error.ClusterTimeout
+}
+
+test "LIVE 3-NODE REAL-TCP VSR CLUSTER: quorum replication, backup redirect, primary crash failover, and durable WAL recovery" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemEnv } {
+        run_live_3node_tcp_cluster_test()?
+    }
+}
+
+priv fn run_live_3node_tcp_cluster_test() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { Error } {
+    let tmp: std.r#test.TempDir = std.r#test.TempDir.new() catch { e => fail Error.Io("$e") }
+    defer tmp.close_quiet()
+    let wal0: str = "${tmp.path()}/node0.wal"
+    let wal1: str = "${tmp.path()}/node1.wal"
+    let wal2: str = "${tmp.path()}/node2.wal"
+    let auth_key: [u8; 32] = parse_auth_key_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+
+    let base_cfg0: LiveClusterConfig = LiveClusterConfig {
+        replica_id: 0,
+        replica_count: 3,
+        client_port: 0u16,
+        peer_port: 0u16,
+        auth_key: .Some(auth_key),
+        heartbeat_ms: 25,
+        view_change_timeout_ms: 140,
+        reconnect_backoff_ms: 10,
+    }
+    let base_cfg1: LiveClusterConfig = LiveClusterConfig {
+        replica_id: 1,
+        replica_count: 3,
+        client_port: 0u16,
+        peer_port: 0u16,
+        auth_key: .Some(auth_key),
+        heartbeat_ms: 25,
+        view_change_timeout_ms: 140,
+        reconnect_backoff_ms: 10,
+    }
+    let base_cfg2: LiveClusterConfig = LiveClusterConfig {
+        replica_id: 2,
+        replica_count: 3,
+        client_port: 0u16,
+        peer_port: 0u16,
+        auth_key: .Some(auth_key),
+        heartbeat_ms: 25,
+        view_change_timeout_ms: 140,
+        reconnect_backoff_ms: 10,
+    }
+
+    let n0: LiveClusterNode = LiveClusterNode.open(wal0, std.os.SyncMode.Ordered, base_cfg0)?
+    let n1: LiveClusterNode = LiveClusterNode.open(wal1, std.os.SyncMode.Ordered, base_cfg1) catch {
+        e => { n0.close_quiet(); fail e }
+    }
+    let n2: LiveClusterNode = LiveClusterNode.open(wal2, std.os.SyncMode.Ordered, base_cfg2) catch {
+        e => { n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+
+    let peer_addrs: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.localhost(n0.peer_port()),
+        std.sys.SocketAddr.localhost(n1.peer_port()),
+        std.sys.SocketAddr.localhost(n2.peer_port()),
+    ]
+    cnode_set_peer_addrs(mut n0, peer_addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n1, peer_addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    cnode_set_peer_addrs(mut n2, peer_addrs) catch { e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    // Connect real non-blocking TCP client to Primary (node 0) and Backup (node 1)
+    let c_p0: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n0.client_port()), .None) catch {
+        e => { n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c_p0, true) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx_p0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess_p0: AuthSession = AuthSession.new()
+
+    // 1. Submit CreateAccounts([1, 2]) over real authenticated TGB2 TCP to Primary (node 0)
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 0,
+    )
+    let accts_pay: Vec<u8> = encode_accounts_payload([a1, a2]) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c_p0, mut sess_p0, .Some(auth_key), OP_CREATE_ACCOUNTS, accts_pay) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let rep_accts: WireFrame = step_three_nodes_until_reply(
+        mut n0, mut n1, mut n2, c_p0, mut rx_p0, .Some(auth_key), 500,
+    ) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert rep_accts.op == OP_CREATE_ACCOUNTS && rep_accts.status == STATUS_OK
+    let acct_errs: Vec<WireBatchError> = decode_batch_errors(rep_accts.payload) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert acct_errs.is_empty()
+
+    // 2. Submit PostTransfers([tx #10: 1 -> 2 for 50_000]) over real TCP to Primary (node 0)
+    let tx10: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(50_000),
+        840u32,
+        1u16,
+        0,
+    )
+    let tx10_pay: Vec<u8> = encode_transfers_payload([tx10]) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    nb_send_client_req(c_p0, mut sess_p0, .Some(auth_key), OP_POST_TRANSFERS, tx10_pay) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let rep_tx10: WireFrame = step_three_nodes_until_reply(
+        mut n0, mut n1, mut n2, c_p0, mut rx_p0, .Some(auth_key), 500,
+    ) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert rep_tx10.op == OP_POST_TRANSFERS && rep_tx10.status == STATUS_OK
+    let tx10_errs: Vec<WireBatchError> = decode_batch_errors(rep_tx10.payload) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert tx10_errs.is_empty()
+
+    // Drive a few more poll turns so Commit propagates to BOTH backups over real TCP!
+    for _ in 0..200 {
+        n0.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        n2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+        if n0.applied_op() == 2 && n1.applied_op() == 2 && n2.applied_op() == 2 {
+            break
+        }
+    }
+
+    // Verify all 3 live nodes converged over real TCP with identical state and conservation!
+    assert n0.commit_num() == 2 && n1.commit_num() == 2 && n2.commit_num() == 2
+    assert n0.applied_op() == 2 && n1.applied_op() == 2 && n2.applied_op() == 2
+    assert cnode_peer_frames_sent(n0) > 0 && cnode_peer_frames_recv(n1) > 0 && cnode_peer_frames_recv(n2) > 0
+    let snap0: Vec<blood_ledger.Account> = cnode_snapshot_accounts(n0) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let snap1: Vec<blood_ledger.Account> = cnode_snapshot_accounts(n1) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let snap2: Vec<blood_ledger.Account> = cnode_snapshot_accounts(n2) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert snap0 == snap1 && snap1 == snap2
+    assert snap0.len() == 2
+    let _ = n0.verify_invariants() catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    let _ = n1.verify_invariants() catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+    let _ = n2.verify_invariants() catch { e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e } }
+
+    // 3. Hitting backup node 1 with a write MUST return ERR_NOT_PRIMARY:0, and OP_CLUSTER_STATUS returns exact state!
+    let c_b1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.client_port()), .None) catch {
+        e => { std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c_b1, true) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx_b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess_b1: AuthSession = AuthSession.new()
+
+    nb_send_client_req(c_b1, mut sess_b1, .Some(auth_key), OP_POST_TRANSFERS, tx10_pay) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let rep_redir: WireFrame = step_three_nodes_until_reply(
+        mut n0, mut n1, mut n2, c_b1, mut rx_b1, .Some(auth_key), 200,
+    ) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert rep_redir.status == STATUS_ERR && rep_redir.payload == b"ERR_NOT_PRIMARY:0"
+
+    nb_send_client_req(c_b1, mut sess_b1, .Some(auth_key), OP_CLUSTER_STATUS, []) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    let rep_st: WireFrame = step_three_nodes_until_reply(
+        mut n0, mut n1, mut n2, c_b1, mut rx_b1, .Some(auth_key), 200,
+    ) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert rep_st.status == STATUS_OK
+    let st_b1: ClusterStatusReply = decode_cluster_status(rep_st.payload) catch {
+        e => { std.sys.Net.close_quiet(move c_b1); std.sys.Net.close_quiet(move c_p0); n2.close_quiet(); n1.close_quiet(); n0.close_quiet(); fail e }
+    }
+    assert st_b1.replica_id == 1 && st_b1.view == 0 && st_b1.status_tag == 0u8
+        && st_b1.commit_num == 2 && st_b1.applied_op == 2 && st_b1.account_count == 2 && st_b1.primary_id == 0
+
+    std.sys.Net.close_quiet(move c_b1)
+    std.sys.Net.close_quiet(move c_p0)
+
+    // 4. LIVE PRIMARY CRASH & REAL TCP VIEW-CHANGE FAILOVER!
+    // Kill Primary node 0 completely (closing its TCP listeners & WAL).
+    n0.close_quiet()
+
+    // Step nodes 1 & 2 over real loopback TCP until view change elects node 1 as Primary in view 1!
+    let vc_deadline: u64 = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < vc_deadline {
+        n1.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        n2.step_once(2_000_000) catch { e => { n2.close_quiet(); n1.close_quiet(); fail e } }
+        if n1.view() == 1 && n2.view() == 1 && n1.is_primary() && n2.status() == blood_vsr.ReplicaStatus.Normal {
+            break
+        }
+    }
+    assert n1.view() == 1 && n1.is_primary()
+    assert n2.view() == 1 && !n2.is_primary() && n2.primary_id() == 1
+
+    // 5. Submit post-failover transfer (tx #20: 1 -> 2 for 25_000) over real TCP to NEW Primary (node 1)!
+    let c_p1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n1.client_port()), .None) catch {
+        e => { n2.close_quiet(); n1.close_quiet(); fail Error.Io("$e") }
+    }
+    std.sys.Net.set_nonblocking(c_p1, true) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail Error.Io("$e") }
+    }
+    let rx_p1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sess_p1: AuthSession = AuthSession.new()
+
+    let tx20: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(20),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(25_000),
+        840u32,
+        1u16,
+        0,
+    )
+    let tx20_pay: Vec<u8> = encode_transfers_payload([tx20]) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    nb_send_client_req(c_p1, mut sess_p1, .Some(auth_key), OP_POST_TRANSFERS, tx20_pay) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    let rep_tx20: WireFrame = step_two_nodes_until_reply(
+        mut n1, mut n2, c_p1, mut rx_p1, .Some(auth_key), 500,
+    ) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    assert rep_tx20.op == OP_POST_TRANSFERS && rep_tx20.status == STATUS_OK
+    let tx20_errs: Vec<WireBatchError> = decode_batch_errors(rep_tx20.payload) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }
+    assert tx20_errs.is_empty()
+
+    // Let Commit propagate to backup node 2 over real TCP
+    for _ in 0..200 {
+        n1.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e } }
+        n2.step_once(1_000_000) catch { e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e } }
+        if n1.applied_op() == 3 && n2.applied_op() == 3 {
+            break
+        }
+    }
+    assert n1.commit_num() == 3 && n2.commit_num() == 3
+    assert n1.applied_op() == 3 && n2.applied_op() == 3
+
+    let a2_n1: blood_ledger.Account = (cnode_get_account(n1, blood_ledger.U128.from_u64(2)) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }) ?? {
+        std.sys.Net.close_quiet(move c_p1)
+        n2.close_quiet()
+        n1.close_quiet()
+        fail Error.WireCorrupt
+    }
+    let a2_n2: blood_ledger.Account = (cnode_get_account(n2, blood_ledger.U128.from_u64(2)) catch {
+        e => { std.sys.Net.close_quiet(move c_p1); n2.close_quiet(); n1.close_quiet(); fail e }
+    }) ?? {
+        std.sys.Net.close_quiet(move c_p1)
+        n2.close_quiet()
+        n1.close_quiet()
+        fail Error.WireCorrupt
+    }
+    assert a2_n1.credits_posted == blood_ledger.U128.from_u64(75_000)
+    assert a2_n2.credits_posted == blood_ledger.U128.from_u64(75_000)
+
+    std.sys.Net.close_quiet(move c_p1)
+    n1.close_quiet()
+    n2.close_quiet()
+
+    // 6. DURABLE ON-DISK WAL RECOVERY ON RESTART!
+    let rec0: WalStore = WalStore.open(wal0, std.os.SyncMode.Stable)?
+    defer rec0.close_quiet()
+    let rec1: WalStore = WalStore.open(wal1, std.os.SyncMode.Stable)?
+    defer rec1.close_quiet()
+    let rec2: WalStore = WalStore.open(wal2, std.os.SyncMode.Stable)?
+    defer rec2.close_quiet()
+
+    assert rec0.recovery().records_replayed == 2
+    assert rec1.recovery().records_replayed == 3
+    assert rec2.recovery().records_replayed == 3
+    assert (rec0.get_account(blood_ledger.U128.from_u64(2))? ?? fail Error.WireCorrupt).credits_posted == blood_ledger.U128.from_u64(50_000)
+    assert (rec1.get_account(blood_ledger.U128.from_u64(2))? ?? fail Error.WireCorrupt).credits_posted == blood_ledger.U128.from_u64(75_000)
+    assert (rec2.get_account(blood_ledger.U128.from_u64(2))? ?? fail Error.WireCorrupt).credits_posted == blood_ledger.U128.from_u64(75_000)
+    assert rec1.snapshot_accounts()? == rec2.snapshot_accounts()?
+    let _ = rec0.verify_invariants()?
+    let _ = rec1.verify_invariants()?
+    let _ = rec2.verify_invariants()?
+}

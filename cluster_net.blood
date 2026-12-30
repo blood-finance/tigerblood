@@ -1,0 +1,2661 @@
+namespace tigerblood
+
+// =============================================================================
+// Live Multi-Node VSR TCP Cluster Node & Transport (`cluster_net.blood`)
+// =============================================================================
+// Composes:
+//   - `blood_vsr.Replica` (Viewstamped Replication consensus)
+//   - `WalStore` (durable on-disk CRC-32 chained WAL + double-entry `blood_ledger.Ledger`)
+//   - Durable fsynced VSR sidecar checkpoint (`<wal_path>.vsr`, `TBVS` v1 + CRC-32)
+//   - `ClusterPayloadStore` (content-verified canonical `ClusterOp` payload store)
+//   - Single non-blocking `std.sys.Poll` event loop multiplexing:
+//       * Client TCP listener (`TGBL` or HMAC-SHA256 `TGB2`)
+//       * Peer TCP listener (`TBPR` CRC-32 + optional HMAC-SHA256 + monotonic seq/session binding)
+//       * Outbound lazy non-blocking peer TCP sockets with automatic reconnect backoff & FIN probe
+//       * `std.sys.Clock`-driven primary `Commit` heartbeats, `retransmit_uncommitted`, and view-change timers
+//       * FIFO quorum-gated pending client reply table (1 in-flight write/conn; replies ONLY after quorum + fsync!)
+
+/// Default primary heartbeat interval in milliseconds.
+pub const DEFAULT_HEARTBEAT_MS: u64 = 100
+/// Default backup view-change timeout in milliseconds when primary goes silent.
+pub const DEFAULT_VIEW_CHANGE_TIMEOUT_MS: u64 = 500
+/// Default reconnect backoff for unreachable/crashed peers in milliseconds.
+pub const DEFAULT_RECONNECT_BACKOFF_MS: u64 = 50
+/// Maximum buffered outbound bytes per peer connection before resetting slow/dead peer queue.
+pub const MAX_PEER_TX_QUEUE_BYTES: u64 = 16_777_216
+
+// H4: Partitioned Poll tokens using top 2 tag bits (`kind = tok >> 62`) so categories can never collide.
+priv const CLUSTER_TAG_SHIFT: u64 = 62
+priv const CLUSTER_TAG_LISTENER: u64 = 0
+priv const CLUSTER_TAG_CLIENT: u64 = 1
+priv const CLUSTER_TAG_PEER_IN: u64 = 2
+priv const CLUSTER_TAG_PEER_OUT: u64 = 3
+priv const CLUSTER_TAG_PAYLOAD_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+
+priv const CLUSTER_TOKEN_CLIENT_LISTENER: u64 = (CLUSTER_TAG_LISTENER << CLUSTER_TAG_SHIFT) | 1
+priv const CLUSTER_TOKEN_PEER_LISTENER: u64 = (CLUSTER_TAG_LISTENER << CLUSTER_TAG_SHIFT) | 2
+
+// Durable VSR sidecar checkpoint format (`<wal_path>.vsr`).
+priv const VSR_CKPT_MAGIC: [u8; 4] = b"TBVS"
+priv const VSR_CKPT_VERSION: u8 = 1
+priv const VSR_CKPT_HEADER_LEN: u64 = 96
+
+/// Configuration for a live TCP VSR cluster replica.
+pub struct LiveClusterConfig {
+    pub replica_id: u64
+    pub replica_count: u64
+    pub client_port: u16 = 0u16
+    pub peer_port: u16 = 0u16
+    pub peer_addrs: Vec<std.sys.SocketAddr> = []
+    pub auth_key: Option<[u8; 32]> = .None
+    pub max_clients: u64 = MAX_CONCURRENT_CLIENTS
+    pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+    /// Maximum ms allowed to complete a partial frame once bytes arrive (`0` = inherit `idle_timeout_ms`).
+    pub frame_timeout_ms: u64 = 0
+    pub max_requests_per_conn: u64 = MAX_REQUESTS_PER_CONNECTION
+    pub heartbeat_ms: u64 = DEFAULT_HEARTBEAT_MS
+    pub view_change_timeout_ms: u64 = DEFAULT_VIEW_CHANGE_TIMEOUT_MS
+    pub reconnect_backoff_ms: u64 = DEFAULT_RECONNECT_BACKOFF_MS
+    /// Quorum timeout for pending client writes (`0` = automatic deadline strictly shorter than `idle_timeout_ms`).
+    pub write_timeout_ms: u64 = 0
+    /// When `true` (default), `OP_LOOKUP_ACCOUNT` and `OP_VERIFY_INVARIANTS` require the Normal Primary
+    /// with `applied_op >= commit_num` to enforce linearizable reads.
+    pub strict_reads: bool = true
+}
+
+/// Owned client TCP connection inside `LiveClusterNode`.
+priv linear struct ClusterClientConn {
+    token: u64
+    vsr_client_id: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_offset: u64
+    last_activity_ns: u64
+    frame_start_ns: u64
+    requests_served: u64
+    next_vsr_req_num: u64
+    auth_session: AuthSession
+    last_interest: Option<std.sys.Interest>
+    has_pending_write: bool
+    closing: bool
+    peer_eof: bool
+}
+
+/// Owned inbound peer TCP connection (receives `TBPR` VSR frames from a sibling replica).
+priv linear struct PeerInConn {
+    token: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    connected_ns: u64
+    last_activity_ns: u64
+    frame_start_ns: u64
+    authenticated: bool
+    bound_from_replica: Option<u64>
+    bound_session_id: u64
+    last_recv_seq: u64
+    peer_eof: bool
+}
+
+/// Owned outbound peer TCP connection slot (one per replica ID, lazily dialed non-blocking).
+priv linear struct PeerOutSlot {
+    peer_id: u64
+    token: u64
+    conn: Option<std.os.Fd>
+    connecting: bool
+    session_id: u64
+    next_send_seq: u64
+    tx: std.bytes.Bytes
+    tx_offset: u64
+    last_interest: Option<std.sys.Interest>
+    next_dial_ns: u64
+}
+
+/// Client write waiting for VSR quorum commit + durable WAL fsync before replying over TCP.
+@derive(Copy, Eq)
+priv struct PendingClientOp {
+    conn_token: u64
+    wire_op: u8
+    vsr_op: u64
+    submitted_ns: u64
+}
+
+/// Decoded durable VSR sidecar checkpoint (`<wal_path>.vsr`).
+@derive(Eq, Show)
+priv struct VsrCheckpoint {
+    replica_count: u64
+    replica_id: u64
+    view: u64
+    normal_view: u64
+    status_tag: u8
+    op_num: u64
+    commit_num: u64
+    applied_op: u64
+    next_client_seq: u64
+    next_propose_ts: u64
+    wal_seq: u64
+    wal_crc: u32
+    log: Vec<blood_vsr.LogEntry>
+    payloads: Vec<AttachedPayload>
+}
+
+/// Snapshot of durable VSR metadata persisted to `<wal_path>.vsr` (used for dirty tracking).
+@derive(Copy, Eq)
+priv struct VsrPersistMark {
+    view: u64
+    normal_view: u64
+    status_tag: u8
+    op_num: u64
+    commit_num: u64
+    applied_op: u64
+    wal_seq: u64
+}
+
+/// Live multi-node VSR replica with durable `WalStore` + `.vsr` persistence and real TCP transport.
+pub linear struct LiveClusterNode {
+    priv replica: blood_vsr.Replica
+    priv store: WalStore
+    priv payloads: ClusterPayloadStore
+    priv applied_op: u64
+    priv next_propose_ts: u64
+    priv next_client_seq: u64
+    priv next_peer_session_id: u64
+    priv config: LiveClusterConfig
+    priv client_listener: std.os.Fd
+    priv peer_listener: std.os.Fd
+    priv bound_client_port: u16
+    priv bound_peer_port: u16
+    priv poller: std.sys.Poller
+    priv clients: Vec<ClusterClientConn>
+    priv peer_in: Vec<PeerInConn>
+    priv peer_out: Vec<PeerOutSlot>
+    priv pending_ops: Vec<PendingClientOp>
+    priv events: Vec<std.sys.PollEvent>
+    priv next_client_token_seq: u64
+    priv next_peer_in_token_seq: u64
+    priv last_heartbeat_sent_ns: u64
+    priv last_primary_contact_ns: u64
+    priv last_vc_rebroadcast_ns: u64
+    priv peer_frames_sent: u64
+    priv peer_frames_recv: u64
+    priv peer_in_evicted: u64
+    priv last_persisted: VsrPersistMark
+}
+
+pub fn LiveClusterNode.replica_id(node: LiveClusterNode) -> u64 {
+    node.replica.replica_id()
+}
+
+pub fn LiveClusterNode.view(node: LiveClusterNode) -> u64 {
+    node.replica.view()
+}
+
+pub fn LiveClusterNode.status(node: LiveClusterNode) -> blood_vsr.ReplicaStatus {
+    node.replica.status()
+}
+
+pub fn LiveClusterNode.is_primary(node: LiveClusterNode) -> bool {
+    node.replica.status() == blood_vsr.ReplicaStatus.Normal && node.replica.is_primary()
+}
+
+pub fn LiveClusterNode.primary_id(node: LiveClusterNode) -> u64 {
+    node.replica.config().primary_for_view(node.replica.view())
+}
+
+pub fn LiveClusterNode.op_num(node: LiveClusterNode) -> u64 {
+    node.replica.op_num()
+}
+
+pub fn LiveClusterNode.commit_num(node: LiveClusterNode) -> u64 {
+    node.replica.commit_num()
+}
+
+pub fn LiveClusterNode.applied_op(node: LiveClusterNode) -> u64 {
+    node.applied_op
+}
+
+pub fn LiveClusterNode.client_port(node: LiveClusterNode) -> u16 {
+    node.bound_client_port
+}
+
+pub fn LiveClusterNode.peer_port(node: LiveClusterNode) -> u16 {
+    node.bound_peer_port
+}
+
+pub fn LiveClusterNode.wal_path(node: LiveClusterNode) -> view str {
+    node.store.path()
+}
+
+priv fn cnode_peer_frames_sent(node: LiveClusterNode) -> u64 {
+    node.peer_frames_sent
+}
+
+priv fn cnode_peer_frames_recv(node: LiveClusterNode) -> u64 {
+    node.peer_frames_recv
+}
+
+priv fn cnode_peer_in_evicted(node: LiveClusterNode) -> u64 {
+    node.peer_in_evicted
+}
+
+priv fn cnode_peer_in_count(node: LiveClusterNode) -> u64 {
+    node.peer_in.len()
+}
+
+priv fn cnode_client_count(node: LiveClusterNode) -> u64 {
+    node.clients.len()
+}
+
+priv fn cnode_last_timestamp(node: LiveClusterNode) -> u64 fails { Error } {
+    node.store.last_timestamp()?
+}
+
+priv fn cnode_mark_poisoned(mut node: LiveClusterNode) {
+    wal_store_mark_poisoned(mut node.store)
+}
+
+priv fn cnode_peer_out_connected(node: LiveClusterNode, pid: u64) -> bool {
+    node.peer_out[pid].conn.is_some()
+}
+
+priv fn cnode_payload_lookup(node: LiveClusterNode, client_id: u64, request_num: u64) -> Option<Vec<u8>> {
+    node.payloads.lookup(client_id, request_num)
+}
+
+priv fn cnode_get_account(
+    node: LiveClusterNode,
+    id: blood_ledger.U128,
+) -> Option<blood_ledger.Account> fails { Error } {
+    node.store.get_account(id)?
+}
+
+priv fn cnode_snapshot_accounts(node: LiveClusterNode) -> Vec<blood_ledger.Account> fails { Error } {
+    node.store.snapshot_accounts()?
+}
+
+pub fn LiveClusterNode.verify_invariants(node: LiveClusterNode) -> Vec<blood_ledger.LedgerConservation> fails { Error } {
+    node.store.verify_invariants()?
+}
+
+pub fn LiveClusterNode.cluster_status(node: LiveClusterNode) -> ClusterStatusReply fails { Error } {
+    ClusterStatusReply {
+        replica_id: node.replica_id(),
+        view: node.view(),
+        status_tag: replica_status_to_tag(node.status()),
+        op_num: node.op_num(),
+        commit_num: node.commit_num(),
+        applied_op: node.applied_op(),
+        account_count: node.store.account_count()?,
+        primary_id: node.primary_id(),
+    }
+}
+
+/// Updates the peer address table after binding ephemeral peer listeners (useful for tests).
+priv fn cnode_set_peer_addrs(
+    mut node: LiveClusterNode,
+    addrs: Vec<std.sys.SocketAddr>,
+) fails { Error } {
+    if addrs.len() != node.config.replica_count {
+        fail Error.InvalidArgs("peer_addrs length must match replica_count")
+    }
+    node.config.peer_addrs = addrs.clone()
+}
+
+priv fn socket_addr_port(addr: std.sys.SocketAddr) -> u16 {
+    match addr {
+        std.sys.SocketAddr.V4 { port, .. } => port
+        std.sys.SocketAddr.V6 { port, .. } => port
+    }
+}
+
+/// Parses a comma-separated list of `host:port` peer endpoints (supports `localhost:PORT` and raw IPv4/IPv6).
+/// Rejects port `0`, duplicates, and invalid/even replica counts.
+pub fn parse_peer_addrs(raw: str) -> Vec<std.sys.SocketAddr> fails { Error } {
+    let bytes: [u8] = raw
+    if bytes.is_empty() {
+        fail Error.InvalidArgs("--peers cannot be empty")
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    let start: u64 = 0
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == ',' {
+            let part: str = raw[start..i].clone()
+            let normalized: str = if part.starts_with("localhost:") {
+                let tail: str = part[10..part.len()].clone()
+                "127.0.0.1:$tail"
+            } else {
+                part
+            }
+            let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse(normalized) catch {
+                _ => fail Error.InvalidArgs("invalid peer address in --peers")
+            }
+            if socket_addr_port(addr) == 0u16 {
+                fail Error.InvalidArgs("peer port in --peers cannot be 0")
+            }
+            for j in 0..out.len() {
+                if out[j] == addr {
+                    fail Error.InvalidArgs("duplicate peer address in --peers")
+                }
+            }
+            out.push(addr)
+            start = i + 1
+        }
+    }
+    if out.len() < 3 || (out.len() % 2) == 0 {
+        fail Error.InvalidArgs("--peers must specify an odd replica count >= 3")
+    }
+    out
+}
+
+priv fn validate_live_cluster_config(config: LiveClusterConfig) fails { Error } {
+    if config.idle_timeout_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("idle_timeout_ms exceeds maximum allowed timeout")
+    }
+    if config.frame_timeout_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("frame_timeout_ms exceeds maximum allowed timeout")
+    }
+    if config.heartbeat_ms == 0 {
+        fail Error.InvalidArgs("heartbeat_ms must be >= 1")
+    }
+    if config.view_change_timeout_ms > MAX_TIMEOUT_MS || config.view_change_timeout_ms <= config.heartbeat_ms {
+        fail Error.InvalidArgs("view_change_timeout_ms must be > heartbeat_ms and <= $MAX_TIMEOUT_MS")
+    }
+    if config.reconnect_backoff_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("reconnect_backoff_ms exceeds maximum allowed timeout")
+    }
+    if config.write_timeout_ms > MAX_TIMEOUT_MS {
+        fail Error.InvalidArgs("write_timeout_ms exceeds maximum allowed timeout")
+    }
+    if !config.peer_addrs.is_empty() && config.peer_addrs.len() != config.replica_count {
+        fail Error.InvalidArgs("peer_addrs length must match replica_count")
+    }
+}
+
+priv fn effective_cluster_timeouts_ns(config: LiveClusterConfig) -> (u64, u64, u64) {
+    let write_ms: u64 = if config.write_timeout_ms != 0 {
+        config.write_timeout_ms
+    } else if config.idle_timeout_ms != 0 {
+        std.num.max(1, (config.idle_timeout_ms * 3) / 4)
+    } else {
+        std.num.max(config.view_change_timeout_ms * 4, 2_000)
+    }
+    let frame_ms: u64 = if config.frame_timeout_ms != 0 {
+        config.frame_timeout_ms
+    } else {
+        config.idle_timeout_ms
+    }
+    (write_ms * 1_000_000, config.idle_timeout_ms * 1_000_000, frame_ms * 1_000_000)
+}
+
+priv fn is_view_installed(
+    prev_status: blood_vsr.ReplicaStatus,
+    prev_view: u64,
+    after_status: blood_vsr.ReplicaStatus,
+    after_view: u64,
+) -> bool {
+    after_status == blood_vsr.ReplicaStatus.Normal
+        && (prev_status != blood_vsr.ReplicaStatus.Normal || after_view != prev_view)
+}
+
+priv fn should_evict_peer_in(
+    authenticated: bool,
+    connected_ns: u64,
+    last_activity_ns: u64,
+    frame_start_ns: u64,
+    now_ns: u64,
+    unauth_limit_ns: u64,
+    auth_idle_ns: u64,
+    frame_limit_ns: u64,
+) -> bool {
+    let unauth_expired: bool = !authenticated && is_deadline_elapsed(now_ns, connected_ns, unauth_limit_ns)
+    let auth_idle_expired: bool = authenticated && is_deadline_elapsed(now_ns, last_activity_ns, auth_idle_ns)
+    let frame_expired: bool = frame_start_ns != 0 && is_deadline_elapsed(now_ns, frame_start_ns, frame_limit_ns)
+    unauth_expired || auth_idle_expired || frame_expired
+}
+
+priv fn make_vsr_client_id(replica_id: u64, view: u64, local_conn_seq: u64) -> u64 {
+    let seq_part: u64 = if (local_conn_seq & 0xFFFF_FFFFu64) == 0 {
+        1u64
+    } else {
+        local_conn_seq & 0xFFFF_FFFFu64
+    }
+    ((replica_id + 1) << 48) | ((view & 0xFFFFu64) << 32) | seq_part
+}
+
+priv fn max_ts_in_cluster_op(op: ClusterOp) -> u64 {
+    match op {
+        ClusterOp.CreateAccounts(accts) => {
+            let best: u64 = 0
+            for i in 0..accts.len() {
+                best = std.num.max(best, accts[i].timestamp)
+            }
+            best
+        }
+        ClusterOp.CreateTransfers(txs) => {
+            let best: u64 = 0
+            for i in 0..txs.len() {
+                best = std.num.max(best, txs[i].timestamp)
+            }
+            best
+        }
+        ClusterOp.ExpirePending(ts) => ts
+    }
+}
+
+// =============================================================================
+// Durable VSR Sidecar Checkpoint Codec & Restore (`<wal_path>.vsr`)
+// =============================================================================
+
+priv fn encode_vsr_checkpoint(ckpt: VsrCheckpoint) -> Vec<u8> fails { Error } {
+    if ckpt.log.len() > PEER_MAX_LOG_ENTRIES || ckpt.payloads.len() > PEER_MAX_ATTACHED_PAYLOADS {
+        fail Error.BatchTooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(VSR_CKPT_HEADER_LEN + ckpt.log.len() * 40 + 64)
+    out.push_bytes(VSR_CKPT_MAGIC)
+    out.push_byte(VSR_CKPT_VERSION)
+    out.push_byte(ckpt.status_tag)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u64_le(ckpt.replica_count)
+    out.push_u64_le(ckpt.replica_id)
+    out.push_u64_le(ckpt.view)
+    out.push_u64_le(ckpt.normal_view)
+    out.push_u64_le(ckpt.op_num)
+    out.push_u64_le(ckpt.commit_num)
+    out.push_u64_le(ckpt.applied_op)
+    out.push_u64_le(ckpt.next_client_seq)
+    out.push_u64_le(ckpt.next_propose_ts)
+    out.push_u64_le(ckpt.wal_seq)
+    out.push_u32_le(ckpt.wal_crc)
+    out.push_u32_le(ckpt.log.len().to_u32())
+    for i in 0..ckpt.log.len() {
+        let e: blood_vsr.LogEntry = ckpt.log[i]
+        out.push_u64_le(e.op)
+        out.push_u64_le(e.view)
+        out.push_u64_le(e.client_id)
+        out.push_u64_le(e.request_num)
+        out.push_u64_le(e.payload_hash)
+    }
+    out.push_u32_le(ckpt.payloads.len().to_u32())
+    for i in 0..ckpt.payloads.len() {
+        let ap: AttachedPayload = ckpt.payloads[i]
+        out.push_u64_le(ap.client_id)
+        out.push_u64_le(ap.request_num)
+        out.push_u32_le(ap.payload.len().to_u32())
+        out.push_bytes(ap.payload)
+    }
+    let crc: u32 = blood_ledger.crc32_ieee(out)
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_vsr_checkpoint(data: [u8]) -> VsrCheckpoint fails { Error } {
+    if data.len() < VSR_CKPT_HEADER_LEN + 8 {
+        fail Error.WireTruncated
+    }
+    if data[0] != VSR_CKPT_MAGIC[0]
+        || data[1] != VSR_CKPT_MAGIC[1]
+        || data[2] != VSR_CKPT_MAGIC[2]
+        || data[3] != VSR_CKPT_MAGIC[3]
+        || data[4] != VSR_CKPT_VERSION
+        || data[6] != 0u8
+        || data[7] != 0u8
+    {
+        fail Error.WireCorrupt
+    }
+    let body_end: u64 = data.len() - 4
+    let want_crc: u32 = wire_load_u32_le(data, body_end)
+    let got_crc: u32 = blood_ledger.crc32_ieee(data[0..body_end])
+    if got_crc != want_crc {
+        fail Error.WireChecksumMismatch
+    }
+    let status_tag: u8 = data[5]
+    if status_tag > 2u8 {
+        fail Error.WireCorrupt
+    }
+    let replica_count: u64 = wire_load_u64_le(data, 8)
+    let replica_id: u64 = wire_load_u64_le(data, 16)
+    let view: u64 = wire_load_u64_le(data, 24)
+    let normal_view: u64 = wire_load_u64_le(data, 32)
+    let op_num: u64 = wire_load_u64_le(data, 40)
+    let commit_num: u64 = wire_load_u64_le(data, 48)
+    let applied_op: u64 = wire_load_u64_le(data, 56)
+    let next_client_seq: u64 = wire_load_u64_le(data, 64)
+    let next_propose_ts: u64 = wire_load_u64_le(data, 72)
+    let wal_seq: u64 = wire_load_u64_le(data, 80)
+    let wal_crc: u32 = wire_load_u32_le(data, 88)
+    let log_len: u64 = wire_load_u32_le(data, 92).to_u64()
+    if log_len > PEER_MAX_LOG_ENTRIES || log_len != op_num || commit_num > op_num || applied_op > commit_num || normal_view > view {
+        fail Error.WireCorrupt
+    }
+    let pos: u64 = 96
+    if body_end - pos < log_len * 40 + 4 {
+        fail Error.WireTruncated
+    }
+    let log: Vec<blood_vsr.LogEntry> = Vec.with_capacity(log_len)
+    for _ in 0..log_len {
+        log.push(blood_vsr.LogEntry {
+            op: wire_load_u64_le(data, pos),
+            view: wire_load_u64_le(data, pos + 8),
+            client_id: wire_load_u64_le(data, pos + 16),
+            request_num: wire_load_u64_le(data, pos + 24),
+            payload_hash: wire_load_u64_le(data, pos + 32),
+        })
+        pos += 40
+    }
+    let payload_count: u64 = wire_load_u32_le(data, pos).to_u64()
+    pos += 4
+    if payload_count > PEER_MAX_ATTACHED_PAYLOADS {
+        fail Error.BatchTooLarge
+    }
+    let payloads: Vec<AttachedPayload> = Vec.with_capacity(payload_count)
+    for _ in 0..payload_count {
+        if body_end - pos < 20 {
+            fail Error.WireTruncated
+        }
+        let client_id: u64 = wire_load_u64_le(data, pos)
+        let request_num: u64 = wire_load_u64_le(data, pos + 8)
+        let p_len: u64 = wire_load_u32_le(data, pos + 16).to_u64()
+        pos += 20
+        if body_end - pos < p_len {
+            fail Error.WireTruncated
+        }
+        let raw: Vec<u8> = Vec.with_capacity(p_len)
+        for j in 0..p_len {
+            raw.push(data[pos + j])
+        }
+        pos += p_len
+        payloads.push(AttachedPayload { client_id, request_num, payload: raw })
+    }
+    if pos != body_end {
+        fail Error.WireCorrupt
+    }
+    VsrCheckpoint {
+        replica_count,
+        replica_id,
+        view,
+        normal_view,
+        status_tag,
+        op_num,
+        commit_num,
+        applied_op,
+        next_client_seq,
+        next_propose_ts,
+        wal_seq,
+        wal_crc,
+        log,
+        payloads,
+    }
+}
+
+priv fn send_quorum_prepare_oks(
+    mut replica: blood_vsr.Replica,
+    vsr_cfg: blood_vsr.ClusterConfig,
+    view: u64,
+    op: u64,
+) {
+    for peer in 0..vsr_cfg.replica_count {
+        if peer != replica.replica_id() {
+            let _ = replica.step(blood_vsr.Envelope {
+                from: peer,
+                to: replica.replica_id(),
+                msg: blood_vsr.VsrMessage.PrepareOk {
+                    view,
+                    op,
+                    replica_id: peer,
+                },
+            })
+        }
+    }
+}
+
+/// Reconstructs an exact `blood_vsr.Replica` from a verified `VsrCheckpoint` using ONLY `blood_vsr` public APIs.
+priv fn restore_replica_from_checkpoint(
+    vsr_cfg: blood_vsr.ClusterConfig,
+    ckpt: VsrCheckpoint,
+) -> blood_vsr.Replica fails { Error } {
+    let replica: blood_vsr.Replica = blood_vsr.Replica.new(vsr_cfg, ckpt.replica_id) catch {
+        e => fail Error.Vsr(e)
+    }
+
+    if ckpt.normal_view == 0 {
+        if ckpt.replica_id == 0 {
+            for i in 0..ckpt.log.len() {
+                let e: blood_vsr.LogEntry = ckpt.log[i]
+                let _ = replica.client_request(e.client_id, e.request_num, e.payload_hash) catch {
+                    ve => fail Error.Vsr(ve)
+                }
+            }
+            if ckpt.commit_num != 0 {
+                send_quorum_prepare_oks(mut replica, vsr_cfg, 0, ckpt.commit_num)
+            }
+        } else {
+            for i in 0..ckpt.log.len() {
+                let e: blood_vsr.LogEntry = ckpt.log[i]
+                let _ = replica.step(blood_vsr.Envelope {
+                    from: 0,
+                    to: ckpt.replica_id,
+                    msg: blood_vsr.VsrMessage.Prepare {
+                        view: 0,
+                        op: e.op,
+                        commit: ckpt.commit_num,
+                        entry: e,
+                    },
+                })
+            }
+        }
+    } else {
+        let primary: u64 = vsr_cfg.primary_for_view(ckpt.normal_view)
+        if primary != ckpt.replica_id {
+            let _ = replica.step(blood_vsr.Envelope {
+                from: primary,
+                to: ckpt.replica_id,
+                msg: blood_vsr.VsrMessage.StartView {
+                    view: ckpt.normal_view,
+                    op_num: ckpt.op_num,
+                    commit_num: ckpt.commit_num,
+                    log: ckpt.log.clone(),
+                },
+            })
+        } else {
+            let prefix_log: Vec<blood_vsr.LogEntry> = []
+            for i in 0..ckpt.log.len() {
+                if ckpt.log[i].view < ckpt.normal_view {
+                    prefix_log.push(ckpt.log[i])
+                } else {
+                    break
+                }
+            }
+            let prefix_op: u64 = prefix_log.len()
+            let prefix_commit: u64 = std.num.min(ckpt.commit_num, prefix_op)
+            let _ = replica.start_view_change(ckpt.normal_view) catch {
+                ve => fail Error.Vsr(ve)
+            }
+            for peer in 0..vsr_cfg.replica_count {
+                if peer != ckpt.replica_id {
+                    let _ = replica.step(blood_vsr.Envelope {
+                        from: peer,
+                        to: ckpt.replica_id,
+                        msg: blood_vsr.VsrMessage.DoViewChange {
+                            view: ckpt.normal_view,
+                            old_normal_view: ckpt.normal_view - 1,
+                            op_num: prefix_op,
+                            commit_num: prefix_commit,
+                            replica_id: peer,
+                            log: prefix_log.clone(),
+                        },
+                    })
+                }
+            }
+            for i in prefix_op..ckpt.log.len() {
+                let e: blood_vsr.LogEntry = ckpt.log[i]
+                let _ = replica.client_request(e.client_id, e.request_num, e.payload_hash) catch {
+                    ve => fail Error.Vsr(ve)
+                }
+            }
+            if ckpt.commit_num > prefix_commit {
+                send_quorum_prepare_oks(mut replica, vsr_cfg, ckpt.normal_view, ckpt.commit_num)
+            }
+        }
+    }
+
+    if ckpt.view > ckpt.normal_view {
+        let _ = replica.start_view_change(ckpt.view) catch {
+            ve => fail Error.Vsr(ve)
+        }
+    }
+
+    let got_mark: VsrPersistMark = VsrPersistMark {
+        view: replica.view(),
+        normal_view: replica.normal_view(),
+        status_tag: 0u8,
+        op_num: replica.op_num(),
+        commit_num: replica.commit_num(),
+        applied_op: 0,
+        wal_seq: 0,
+    }
+    let want_mark: VsrPersistMark = VsrPersistMark {
+        view: ckpt.view,
+        normal_view: ckpt.normal_view,
+        status_tag: 0u8,
+        op_num: ckpt.op_num,
+        commit_num: ckpt.commit_num,
+        applied_op: 0,
+        wal_seq: 0,
+    }
+    if got_mark != want_mark || replica.full_log() != ckpt.log {
+        fail Error.ClusterDivergence("restored VSR replica diverged from .vsr checkpoint")
+    }
+    replica
+}
+
+priv fn write_vsr_checkpoint_atomic(
+    wal_path: str,
+    sync_mode: std.os.SyncMode,
+    ckpt: VsrCheckpoint,
+) needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = encode_vsr_checkpoint(ckpt)?
+    let vsr_path: str = "${wal_path}.vsr"
+    let tmp_path: str = "${wal_path}.vsr.tmp"
+
+    let fd: std.os.Fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreate) catch {
+        e => fail Error.Io("$e")
+    }
+    let is_real_fs: bool = std.sys.Fs.native_fd(fd).is_some()
+    std.sys.Fs.truncate(fd, 0) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("$e")
+        }
+    }
+    let written: u64 = std.sys.Fs.write_at(fd, 0, raw) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("$e")
+        }
+    }
+    if written != raw.len() {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error.Io("short .vsr checkpoint write")
+    }
+    std.sys.Fs.sync(fd, sync_mode) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Fs.close(move fd) catch {
+        e => fail Error.Io("$e")
+    }
+    std.sys.Fs.rename(tmp_path, vsr_path) catch {
+        e => fail Error.Io("$e")
+    }
+    if is_real_fs {
+        sync_parent_dir(vsr_path)?
+    }
+}
+
+priv fn read_vsr_checkpoint_if_present(wal_path: str) -> Option<VsrCheckpoint> needs { std.sys.Fs } fails { Error } {
+    let vsr_path: str = "${wal_path}.vsr"
+    let exists: bool = std.sys.Fs.exists(vsr_path) catch {
+        e => fail Error.Io("$e")
+    }
+    if !exists {
+        return .None
+    }
+    let raw: Vec<u8> = std.sys.Fs.read(vsr_path) catch {
+        e => fail Error.Io("$e")
+    }
+    .Some(decode_vsr_checkpoint(raw)?)
+}
+
+priv fn cnode_persist_vsr_if_dirty(mut node: LiveClusterNode) needs { std.sys.Fs } fails { Error } {
+    if node.store.is_poisoned() {
+        fail Error.StorePoisoned
+    }
+    let mark: VsrPersistMark = VsrPersistMark {
+        view: node.replica.view(),
+        normal_view: node.replica.normal_view(),
+        status_tag: replica_status_to_tag(node.replica.status()),
+        op_num: node.replica.op_num(),
+        commit_num: node.replica.commit_num(),
+        applied_op: node.applied_op,
+        wal_seq: node.store.last_seq(),
+    }
+    if mark == node.last_persisted {
+        return
+    }
+
+    let full: [blood_vsr.LogEntry] = node.replica.full_log()
+    let log_vec: Vec<blood_vsr.LogEntry> = Vec.with_capacity(full.len())
+    let pay_vec: Vec<AttachedPayload> = Vec.with_capacity(full.len())
+    for i in 0..full.len() {
+        let e: blood_vsr.LogEntry = full[i]
+        log_vec.push(e)
+        if node.payloads.lookup(e.client_id, e.request_num) is .Some(raw) {
+            pay_vec.push(AttachedPayload {
+                client_id: e.client_id,
+                request_num: e.request_num,
+                payload: raw,
+            })
+        }
+    }
+
+    let ckpt: VsrCheckpoint = VsrCheckpoint {
+        replica_count: node.config.replica_count,
+        replica_id: node.config.replica_id,
+        view: mark.view,
+        normal_view: mark.normal_view,
+        status_tag: mark.status_tag,
+        op_num: mark.op_num,
+        commit_num: mark.commit_num,
+        applied_op: mark.applied_op,
+        next_client_seq: node.next_client_seq,
+        next_propose_ts: node.next_propose_ts,
+        wal_seq: mark.wal_seq,
+        wal_crc: node.store.last_crc(),
+        log: log_vec,
+        payloads: pay_vec,
+    }
+
+    let wal_path_owned: str = node.store.path().to_owned()
+    let smode: std.os.SyncMode = wal_store_sync_mode(node.store)
+    write_vsr_checkpoint_atomic(wal_path_owned, smode, ckpt) catch {
+        e => {
+            wal_store_mark_poisoned(mut node.store)
+            fail e
+        }
+    }
+    node.last_persisted = mark
+}
+
+priv fn cnode_sync_propose_ts(mut node: LiveClusterNode) fails { Error } {
+    let ts: u64 = node.store.last_timestamp()?
+    let full: [blood_vsr.LogEntry] = node.replica.full_log()
+    for i in node.applied_op..full.len() {
+        let e: blood_vsr.LogEntry = full[i]
+        if node.payloads.lookup(e.client_id, e.request_num) is .Some(raw) {
+            if (try decode_cluster_op(raw)) is .Ok(op) {
+                ts = std.num.max(ts, max_ts_in_cluster_op(op))
+            }
+        }
+    }
+    node.next_propose_ts = ts
+}
+
+/// Opens a durable `WalStore` at `data_path` (and restores `<data_path>.vsr` if present),
+/// binds non-blocking client and peer TCP listeners, and initializes a live `LiveClusterNode`.
+pub fn LiveClusterNode.open(
+    data_path: str,
+    sync_mode: std.os.SyncMode,
+    config: LiveClusterConfig,
+) -> LiveClusterNode needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    validate_live_cluster_config(config)?
+    let vsr_cfg: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(config.replica_count) catch {
+        e => fail Error.Vsr(e)
+    }
+    let replica: blood_vsr.Replica = blood_vsr.Replica.new(vsr_cfg, config.replica_id) catch {
+        e => fail Error.Vsr(e)
+    }
+
+    let store: WalStore = WalStore.open(data_path, sync_mode)?
+    let payloads: ClusterPayloadStore = ClusterPayloadStore.new()
+    let applied_op: u64 = 0
+    let next_client_seq: u64 = 1
+    let next_propose_ts: u64 = store.last_timestamp() catch {
+        e => { store.close_quiet(); fail e }
+    }
+
+    let maybe_ckpt: Option<VsrCheckpoint> = read_vsr_checkpoint_if_present(data_path) catch {
+        e => { store.close_quiet(); fail e }
+    }
+    match maybe_ckpt {
+        .None => {
+            if store.wal_bytes() > 0 {
+                store.close_quiet()
+                fail Error.ClusterDivergence("non-empty WAL missing .vsr state checkpoint")
+            }
+        }
+        .Some(ckpt) => {
+            if ckpt.replica_count != config.replica_count || ckpt.replica_id != config.replica_id {
+                store.close_quiet()
+                fail Error.ClusterDivergence(".vsr checkpoint replica identity mismatch")
+            }
+            if store.last_seq() < ckpt.wal_seq {
+                store.close_quiet()
+                fail Error.ClusterDivergence("WAL regressed behind .vsr checkpoint")
+            }
+            if store.last_seq() == ckpt.wal_seq && store.last_crc() != ckpt.wal_crc {
+                store.close_quiet()
+                fail Error.ClusterDivergence("WAL CRC diverged from .vsr checkpoint")
+            }
+            replica = restore_replica_from_checkpoint(vsr_cfg, ckpt) catch {
+                e => { store.close_quiet(); fail e }
+            }
+            for ap in ckpt.payloads {
+                payloads.put_raw(ap.client_id, ap.request_num, ap.payload.clone()) catch {
+                    e => { store.close_quiet(); fail e }
+                }
+            }
+            // Verify every log entry's stored payload matches its payload_hash!
+            let full: [blood_vsr.LogEntry] = replica.full_log()
+            for i in 0..full.len() {
+                let e: blood_vsr.LogEntry = full[i]
+                if payloads.lookup(e.client_id, e.request_num) is .Some(raw) {
+                    if cluster_payload_hash(raw) != e.payload_hash {
+                        store.close_quiet()
+                        fail Error.PayloadHashMismatch(e.op)
+                    }
+                }
+            }
+            applied_op = ckpt.applied_op
+            next_client_seq = std.num.max(ckpt.next_client_seq, 1)
+            next_propose_ts = std.num.max(next_propose_ts, ckpt.next_propose_ts)
+        }
+    }
+
+    let client_listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(config.client_port),
+        std.sys.ListenOptions {},
+    ) catch {
+        e => {
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Net.set_nonblocking(client_listener, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    let bound_client_port: u16 = std.sys.Net.local_port(client_listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+
+    // M2: Bind peer_listener to the configured host+port from config.peer_addrs[replica_id] when provided.
+    let peer_bind_addr: std.sys.SocketAddr = if config.peer_addrs.len() == config.replica_count {
+        config.peer_addrs[config.replica_id]
+    } else {
+        std.sys.SocketAddr.localhost(config.peer_port)
+    }
+    let peer_listener: std.os.Fd = std.sys.Net.listen(
+        peer_bind_addr,
+        std.sys.ListenOptions {},
+    ) catch {
+        e => {
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Net.set_nonblocking(peer_listener, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move peer_listener)
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    let bound_peer_port: u16 = std.sys.Net.local_port(peer_listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move peer_listener)
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move peer_listener)
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        client_listener.borrow(),
+        std.sys.Token { raw: CLUSTER_TOKEN_CLIENT_LISTENER },
+        std.sys.Interest.of(.Readable),
+    ) catch {
+        e => {
+            poll_close_quiet(mut poller)
+            std.sys.Net.close_quiet(move peer_listener)
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+    std.sys.Poll.register_fd(
+        mut poller,
+        peer_listener.borrow(),
+        std.sys.Token { raw: CLUSTER_TOKEN_PEER_LISTENER },
+        std.sys.Interest.of(.Readable),
+    ) catch {
+        e => {
+            poll_close_quiet(mut poller)
+            std.sys.Net.close_quiet(move peer_listener)
+            std.sys.Net.close_quiet(move client_listener)
+            store.close_quiet()
+            fail Error.Io("$e")
+        }
+    }
+
+    let now_ns: u64 = std.sys.Clock.now()
+    let base_session: u64 = ((config.replica_id + 1) << 48) | ((now_ns & 0xFFFF_FFFFu64) << 16) | 1u64
+    let peer_out: Vec<PeerOutSlot> = Vec.with_capacity(config.replica_count)
+    for pid in 0..config.replica_count {
+        let sess_id: u64 = base_session + pid
+        peer_out.push(PeerOutSlot {
+            peer_id: pid,
+            token: (CLUSTER_TAG_PEER_OUT << CLUSTER_TAG_SHIFT) | pid,
+            conn: .None,
+            connecting: false,
+            session_id: sess_id,
+            next_send_seq: 1,
+            tx: std.bytes.Bytes.with_capacity(512),
+            tx_offset: 0,
+            last_interest: .None,
+            next_dial_ns: 0,
+        })
+    }
+
+    let init_mark: VsrPersistMark = VsrPersistMark {
+        view: replica.view(),
+        normal_view: replica.normal_view(),
+        status_tag: replica_status_to_tag(replica.status()),
+        op_num: replica.op_num(),
+        commit_num: replica.commit_num(),
+        applied_op,
+        wal_seq: store.last_seq(),
+    }
+
+    let node: LiveClusterNode = LiveClusterNode {
+        replica,
+        store,
+        payloads,
+        applied_op,
+        next_propose_ts,
+        next_client_seq,
+        next_peer_session_id: base_session + config.replica_count,
+        config: LiveClusterConfig {
+            peer_addrs: config.peer_addrs.clone(),
+            ..config
+        },
+        client_listener,
+        peer_listener,
+        bound_client_port,
+        bound_peer_port,
+        poller,
+        clients: Vec.with_capacity(config.max_clients),
+        peer_in: Vec.with_capacity(config.replica_count * 2),
+        peer_out,
+        pending_ops: [],
+        events: Vec.with_capacity(128),
+        next_client_token_seq: 1,
+        next_peer_in_token_seq: 1,
+        last_heartbeat_sent_ns: now_ns,
+        last_primary_contact_ns: now_ns,
+        last_vc_rebroadcast_ns: now_ns,
+        peer_frames_sent: 0,
+        peer_frames_recv: 0,
+        peer_in_evicted: 0,
+        last_persisted: init_mark,
+    }
+    // Catch up any unapplied committed ops from a restored checkpoint immediately.
+    if node.applied_op < node.replica.commit_num() {
+        let _ = cnode_apply_committed_to_wal(mut node, now_ns) catch {
+            e => { node.close_quiet(); fail e }
+        }
+        cnode_persist_vsr_if_dirty(mut node) catch {
+            e => { node.close_quiet(); fail e }
+        }
+    }
+    cnode_sync_propose_ts(mut node) catch {
+        e => { node.close_quiet(); fail e }
+    }
+    node
+}
+
+/// Closes all sockets, the kernel poller, and the durable `WalStore` cleanly.
+pub fn LiveClusterNode.close_quiet(move node: LiveClusterNode) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let LiveClusterNode {
+        store,
+        client_listener,
+        peer_listener,
+        poller,
+        clients,
+        peer_in,
+        peer_out,
+        ..
+    } = move node
+
+    for c in move clients {
+        let ClusterClientConn { fd, .. } = move c
+        poll_deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    for pin in move peer_in {
+        let PeerInConn { fd, .. } = move pin
+        poll_deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    for pout in move peer_out {
+        let PeerOutSlot { conn, .. } = move pout
+        match move conn {
+            .Some(fd) => {
+                poll_deregister_quiet(mut poller, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+            }
+            .None => {}
+        }
+    }
+    poll_deregister_quiet(mut poller, client_listener.borrow())
+    std.sys.Net.close_quiet(move client_listener)
+    poll_deregister_quiet(mut poller, peer_listener.borrow())
+    std.sys.Net.close_quiet(move peer_listener)
+    poll_close_quiet(mut poller)
+    store.close_quiet()
+}
+
+priv fn cnode_find_client(clients: [ClusterClientConn], token: u64) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cnode_find_peer_in(pins: [PeerInConn], token: u64) -> Option<u64> {
+    for i in 0..pins.len() {
+        if pins[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cnode_remove_client(mut node: LiveClusterNode, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    match try node.clients.swap_remove(idx) {
+        .Ok(conn) => {
+            let ClusterClientConn { fd, token, .. } = move conn
+            poll_deregister_quiet(mut node.poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            let i: u64 = 0
+            while i < node.pending_ops.len() {
+                if node.pending_ops[i].conn_token == token {
+                    match try node.pending_ops.swap_remove(i) {
+                        .Ok(_) => {}
+                        .Err(_) => break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn cnode_remove_peer_in(mut node: LiveClusterNode, idx: u64, evicted: bool) needs { std.sys.Net, std.sys.Poll } {
+    match try node.peer_in.swap_remove(idx) {
+        .Ok(pin) => {
+            let PeerInConn { fd, .. } = move pin
+            poll_deregister_quiet(mut node.poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            if evicted {
+                node.peer_in_evicted += 1
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn cnode_close_peer_out(
+    mut poller: std.sys.Poller,
+    mut slot: PeerOutSlot,
+    next_session_id: u64,
+    now_ns: u64,
+    backoff_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace(mut slot.conn, .None) {
+        .Some(fd) => {
+            poll_deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => {}
+    }
+    slot.connecting = false
+    slot.last_interest = .None
+    slot.session_id = next_session_id
+    slot.next_send_seq = 1
+    slot.tx.clear()
+    slot.tx_offset = 0
+    slot.next_dial_ns = now_ns + backoff_ms * 1_000_000
+}
+
+priv fn cnode_reset_peer_out(
+    mut node: LiveClusterNode,
+    pid: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let sess_id: u64 = node.next_peer_session_id
+    node.next_peer_session_id += 1
+    cnode_close_peer_out(
+        mut node.poller,
+        mut node.peer_out[pid],
+        sess_id,
+        now_ns,
+        node.config.reconnect_backoff_ms,
+    )
+}
+
+priv fn cnode_sync_client_interest(
+    mut poller: std.sys.Poller,
+    mut conn: ClusterClientConn,
+) -> bool needs { std.sys.Poll } {
+    let next_interest: Option<std.sys.Interest> = compute_client_interest(
+        conn.closing,
+        conn.peer_eof,
+        conn.has_pending_write,
+        conn.tx_offset != conn.tx.len(),
+    )
+    sync_fd_interest(mut poller, conn.fd.borrow(), conn.token, mut conn.last_interest, next_interest)
+}
+
+priv fn cnode_sync_peer_out_interest(
+    mut poller: std.sys.Poller,
+    mut slot: PeerOutSlot,
+) -> bool needs { std.sys.Poll } {
+    if slot.conn is .Some(fd) {
+        let next_interest: Option<std.sys.Interest> = compute_client_interest(
+            false,
+            false,
+            false,
+            slot.connecting || slot.tx_offset != slot.tx.len(),
+        )
+        return sync_fd_interest(mut poller, fd.borrow(), slot.token, mut slot.last_interest, next_interest)
+    }
+    true
+}
+
+priv fn cnode_queue_client_frame(
+    mut conn: ClusterClientConn,
+    auth_key: Option<[u8; 32]>,
+    op: u8,
+    status: u8,
+    payload: [u8],
+) -> bool {
+    match auth_key {
+        .None => {
+            let res: Result<(), Error> = try encode_wire_frame(op, status, payload, mut conn.tx)
+            res is .Ok(_)
+        }
+        .Some(key) => {
+            let seq: u64 = match try conn.auth_session.take_send_seq() {
+                .Ok(s) => s
+                .Err(_) => return false
+            }
+            let res: Result<(), Error> = try encode_auth_wire_frame(
+                op,
+                status,
+                AUTH_DIR_SERVER_TO_CLIENT,
+                seq,
+                payload,
+                key,
+                mut conn.tx,
+            )
+            res is .Ok(_)
+        }
+    }
+}
+
+priv fn cnode_queue_client_error(
+    mut conn: ClusterClientConn,
+    auth_key: Option<[u8; 32]>,
+    op: u8,
+    err: Error,
+) -> bool {
+    let msg: Vec<u8> = std.bytes.of_str(opaque_wire_error(err))
+    cnode_queue_client_frame(mut conn, auth_key, op, STATUS_ERR, msg)
+}
+
+priv fn cnode_flush_client_tx(mut conn: ClusterClientConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    nb_flush_tx_from(conn.fd, mut conn.tx, mut conn.tx_offset, mut conn.last_activity_ns, now_ns)
+}
+
+priv fn cnode_drain_client_rx(mut conn: ClusterClientConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    nb_drain_rx_into(conn.fd, mut conn.rx, mut conn.peer_eof, mut conn.last_activity_ns, mut conn.frame_start_ns, now_ns)
+}
+
+priv fn cnode_drain_peer_rx(mut pin: PeerInConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    nb_drain_rx_into(pin.fd, mut pin.rx, mut pin.peer_eof, mut pin.last_activity_ns, mut pin.frame_start_ns, now_ns)
+}
+
+priv fn cnode_set_peer_out_fd(
+    mut poller: std.sys.Poller,
+    mut slot: PeerOutSlot,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Poll } {
+    match std.mem.replace(mut slot.conn, .Some(move fd)) {
+        .Some(old) => {
+            poll_deregister_quiet(mut poller, old.borrow())
+            std.sys.Net.close_quiet(move old)
+        }
+        .None => {}
+    }
+}
+
+/// Ensures the outbound TCP connection to `peer_id` is dialed (lazily, non-blocking) and flushes `slot.tx`.
+priv fn cnode_ensure_and_flush_peer(
+    mut node: LiveClusterNode,
+    peer_id: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if peer_id == node.replica.replica_id() {
+        return
+    }
+    if node.config.peer_addrs.len() != node.config.replica_count {
+        return
+    }
+    if node.peer_out[peer_id].conn.is_none() {
+        if now_ns < node.peer_out[peer_id].next_dial_ns {
+            return
+        }
+        let target: std.sys.SocketAddr = node.config.peer_addrs[peer_id]
+        match try std.sys.Net.connect_start(target) {
+            .Ok(std.os.TcpConnectStart.Connected { fd }) => {
+                let want_w: bool = node.peer_out[peer_id].tx_offset != node.peer_out[peer_id].tx.len()
+                let interest: std.sys.Interest = if want_w {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                    mut node.poller,
+                    fd.borrow(),
+                    std.sys.Token { raw: node.peer_out[peer_id].token },
+                    interest,
+                )
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    node.peer_out[peer_id].next_dial_ns = now_ns + node.config.reconnect_backoff_ms * 1_000_000
+                    return
+                }
+                cnode_set_peer_out_fd(mut node.poller, mut node.peer_out[peer_id], move fd)
+                node.peer_out[peer_id].connecting = false
+                node.peer_out[peer_id].last_interest = .Some(interest)
+            }
+            .Ok(std.os.TcpConnectStart.InProgress { fd }) => {
+                let interest: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+                let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                    mut node.poller,
+                    fd.borrow(),
+                    std.sys.Token { raw: node.peer_out[peer_id].token },
+                    interest,
+                )
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    node.peer_out[peer_id].next_dial_ns = now_ns + node.config.reconnect_backoff_ms * 1_000_000
+                    return
+                }
+                cnode_set_peer_out_fd(mut node.poller, mut node.peer_out[peer_id], move fd)
+                node.peer_out[peer_id].connecting = true
+                node.peer_out[peer_id].last_interest = .Some(interest)
+                return
+            }
+            .Err(_) => {
+                cnode_reset_peer_out(mut node, peer_id, now_ns)
+                return
+            }
+        }
+    }
+
+    if node.peer_out[peer_id].connecting {
+        return
+    }
+
+    let dummy_act: u64 = now_ns
+    let ok: bool = if node.peer_out[peer_id].conn is .Some(fd) {
+        nb_flush_tx_from(
+            fd,
+            mut node.peer_out[peer_id].tx,
+            mut node.peer_out[peer_id].tx_offset,
+            mut dummy_act,
+            now_ns,
+        )
+    } else {
+        true
+    }
+    if !ok || !cnode_sync_peer_out_interest(mut node.poller, mut node.peer_out[peer_id]) {
+        cnode_reset_peer_out(mut node, peer_id, now_ns)
+    }
+}
+
+priv fn collect_log_payloads(
+    payloads: ClusterPayloadStore,
+    commit_num: u64,
+    log: [blood_vsr.LogEntry],
+) -> Vec<AttachedPayload> {
+    let out: Vec<AttachedPayload> = []
+    let overhead: u64 = 128 + log.len() * 40
+    if overhead >= PEER_MAX_BODY {
+        return out
+    }
+    let budget: u64 = PEER_MAX_BODY - overhead
+    let used: u64 = 0
+    for pass in 0..2 {
+        for i in 0..log.len() {
+            let entry: blood_vsr.LogEntry = log[i]
+            let in_pass: bool = if pass == 0 { entry.op > commit_num } else { entry.op <= commit_num }
+            if in_pass && out.len() < PEER_MAX_ATTACHED_PAYLOADS {
+                if payloads.lookup(entry.client_id, entry.request_num) is .Some(raw) {
+                    let need: u64 = 20 + raw.len()
+                    if need <= budget && used <= budget - need {
+                        used += need
+                        out.push(AttachedPayload {
+                            client_id: entry.client_id,
+                            request_num: entry.request_num,
+                            payload: raw,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects attached canonical `ClusterOp` payloads bounded cleanly within `PEER_MAX_BODY`,
+/// prioritizing uncommitted entries (`op > commit_num`) before committed catch-up entries.
+priv fn collect_attached_payloads(
+    payloads: ClusterPayloadStore,
+    msg: blood_vsr.VsrMessage,
+) -> Vec<AttachedPayload> {
+    match msg {
+        blood_vsr.VsrMessage.Prepare { entry, .. } => {
+            if payloads.lookup(entry.client_id, entry.request_num) is .Some(raw) {
+                return [AttachedPayload {
+                    client_id: entry.client_id,
+                    request_num: entry.request_num,
+                    payload: raw,
+                }]
+            }
+            []
+        }
+        blood_vsr.VsrMessage.DoViewChange { commit_num, log, .. } => {
+            collect_log_payloads(payloads, commit_num, log)
+        }
+        blood_vsr.VsrMessage.StartView { commit_num, log, .. } => {
+            collect_log_payloads(payloads, commit_num, log)
+        }
+        _ => []
+    }
+}
+
+/// Serializes outbound `blood_vsr.Envelope` messages (with monotonic peer `seq` + `session_id`
+/// and bounded attached `ClusterOp` payloads) into outbound peer TCP queues and triggers flush/dial.
+/// Never silently swallows `encode_peer_envelope` errors!
+priv fn cnode_enqueue_envelopes(
+    mut node: LiveClusterNode,
+    move envs: Vec<blood_vsr.Envelope>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    for env in move envs {
+        let dst: u64 = env.to
+        if dst == node.replica.replica_id() {
+            continue
+        }
+        if tx_queue_at_cap(node.peer_out[dst].tx.len(), node.peer_out[dst].tx_offset, MAX_PEER_TX_QUEUE_BYTES) {
+            cnode_reset_peer_out(mut node, dst, now_ns)
+            continue
+        }
+        let attached: Vec<AttachedPayload> = collect_attached_payloads(node.payloads, env.msg)
+        let send_seq: u64 = node.peer_out[dst].next_send_seq
+        let send_sess: u64 = node.peer_out[dst].session_id
+        let penv: PeerEnvelope = if attached.is_empty() {
+            PeerEnvelope {
+                seq: send_seq,
+                session_id: send_sess,
+                ..PeerEnvelope.plain(env)
+            }
+        } else {
+            PeerEnvelope {
+                from_replica: env.from,
+                to_replica: dst,
+                seq: send_seq,
+                session_id: send_sess,
+                message: env.msg,
+                payloads: attached,
+            }
+        }
+        encode_peer_envelope(
+            penv,
+            node.config.auth_key,
+            mut node.peer_out[dst].tx,
+        )?
+        node.peer_out[dst].next_send_seq += 1
+        node.peer_frames_sent += 1
+        cnode_ensure_and_flush_peer(mut node, dst, now_ns)
+    }
+}
+
+/// Rejects any still-pending client writes with `ERR_NOT_PRIMARY` if this node is no longer Normal Primary.
+priv fn cnode_fail_pending_not_primary(
+    mut node: LiveClusterNode,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if node.is_primary() || node.pending_ops.is_empty() {
+        return
+    }
+    let hint: u64 = node.primary_id()
+    let dropped: Vec<PendingClientOp> = std.mem.take(mut node.pending_ops)
+    for p in move dropped {
+        if cnode_find_client(node.clients, p.conn_token) is .Some(cidx) {
+            node.clients[cidx].has_pending_write = false
+            let _ = cnode_queue_client_error(
+                mut node.clients[cidx],
+                node.config.auth_key,
+                p.wire_op,
+                Error.NotPrimary(hint),
+            )
+            let _ = cnode_finish_client_step(mut node, p.conn_token, true, now_ns)
+        }
+    }
+}
+
+/// Applies all newly committed VSR log entries `(applied_op + 1)..=commit_num` durably to `node.store`
+/// (`WalStore` with fsync) using the EXACT primary-stamped timestamps from each `ClusterOp`, and
+/// dispatches replies to any waiting TCP clients whose op just committed!
+priv fn cnode_apply_committed_to_wal(
+    mut node: LiveClusterNode,
+    now_ns: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    let commit_num: u64 = node.replica.commit_num()
+    if commit_num < node.applied_op {
+        fail Error.ClusterDivergence("commit_num regressed below applied_op")
+    }
+    let applied_now: u64 = 0
+    let committed: [blood_vsr.LogEntry] = node.replica.committed_log()
+    for op in (node.applied_op + 1)..=commit_num {
+        let entry: blood_vsr.LogEntry = committed[op - 1]
+        let raw: Vec<u8> = match node.payloads.lookup(entry.client_id, entry.request_num) {
+            .Some(bytes) => bytes
+            .None => break
+        }
+        if cluster_payload_hash(raw) != entry.payload_hash {
+            fail Error.PayloadHashMismatch(op)
+        }
+        let decoded: ClusterOp = decode_cluster_op(raw)?
+        let reply_payload: Vec<u8> = match decoded {
+            ClusterOp.CreateAccounts(raw_accts) => {
+                // C2: Apply EXACT primary-stamped deterministic timestamps!
+                let errs: Vec<blood_ledger.BatchError> = node.store.create_accounts(raw_accts)?
+                encode_batch_errors(errs)
+            }
+            ClusterOp.CreateTransfers(raw_txs) => {
+                // C2 + L2: Apply EXACT primary-stamped deterministic timestamps, separating timeout vs overflow errors.
+                let timeout_too_large: bool = false
+                let ts_zero: bool = false
+                for i in 0..raw_txs.len() {
+                    if raw_txs[i].timeout > MAX_TRANSFER_TIMEOUT {
+                        timeout_too_large = true
+                    }
+                    if raw_txs[i].timestamp == 0 {
+                        ts_zero = true
+                    }
+                }
+                if timeout_too_large {
+                    let errs: Vec<blood_ledger.BatchError> = Vec.with_capacity(raw_txs.len())
+                    for i in 0..raw_txs.len() {
+                        errs.push(blood_ledger.BatchError { index: i, error: blood_ledger.Error.InvalidTimeout })
+                    }
+                    encode_batch_errors(errs)
+                } else if ts_zero {
+                    let errs: Vec<blood_ledger.BatchError> = Vec.with_capacity(raw_txs.len())
+                    for i in 0..raw_txs.len() {
+                        errs.push(blood_ledger.BatchError { index: i, error: blood_ledger.Error.ZeroTimestamp })
+                    }
+                    encode_batch_errors(errs)
+                } else {
+                    let errs: Vec<blood_ledger.BatchError> = node.store.post_transfers(raw_txs)?
+                    encode_batch_errors(errs)
+                }
+            }
+            ClusterOp.ExpirePending(now_ts) => {
+                // C2: Apply EXACT primary-stamped explicit now_ts!
+                let expired: u64 = if now_ts == 0 {
+                    0
+                } else {
+                    node.store.expire_pending_if_active(now_ts)?
+                }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_le(expired)
+                std.bytes.Bytes.into_vec(move out)
+            }
+        }
+
+        node.applied_op = op
+        applied_now += 1
+        node.next_propose_ts = std.num.max(node.next_propose_ts, node.store.last_timestamp()?)
+
+        // Complete any pending client request waiting for this committed op!
+        let pi: u64 = 0
+        while pi < node.pending_ops.len() {
+            if node.pending_ops[pi].vsr_op == op {
+                let p: PendingClientOp = match try node.pending_ops.swap_remove(pi) {
+                    .Ok(item) => item
+                    .Err(_) => break
+                }
+                if cnode_find_client(node.clients, p.conn_token) is .Some(cidx) {
+                    node.clients[cidx].has_pending_write = false
+                    let _ = cnode_queue_client_frame(
+                        mut node.clients[cidx],
+                        node.config.auth_key,
+                        p.wire_op,
+                        STATUS_OK,
+                        reply_payload,
+                    )
+                    let _ = cnode_finish_client_step(mut node, p.conn_token, true, now_ns)
+                }
+            } else {
+                pi += 1
+            }
+        }
+    }
+    applied_now
+}
+
+/// Validates and handles one decoded client `WireFrame` on `LiveClusterNode`.
+/// - Increments `requests_served` on EVERY dispatched request (including writes & errors).
+/// - Reads (`OP_LOOKUP_ACCOUNT`, `OP_VERIFY_INVARIANTS`) enforce linearizable read guard (M4).
+/// - Writes (`OP_CREATE_ACCOUNTS`, `OP_POST_TRANSFERS`, `OP_EXPIRE_PENDING`) stamp deterministic
+///   primary timestamps BEFORE VSR replication, persist `.vsr` BEFORE flushing `Prepare`, and
+///   cap each connection to 1 in-flight write to preserve strict FIFO ordering!
+priv fn cnode_dispatch_client_request(
+    mut node: LiveClusterNode,
+    cidx: u64,
+    req: WireFrame,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    if node.store.is_poisoned() {
+        let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.StorePoisoned)
+        let _ = cnode_flush_client_tx(mut node.clients[cidx], now_ns)
+        fail Error.StorePoisoned
+    }
+    node.clients[cidx].requests_served += 1
+
+    if req.status != STATUS_OK {
+        let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.WireCorrupt)
+        return
+    }
+
+    if req.op == OP_PING {
+        if !req.payload.is_empty() {
+            let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.WireCorrupt)
+            return
+        }
+        let _ = cnode_queue_client_frame(mut node.clients[cidx], node.config.auth_key, OP_PING, STATUS_OK, b"PONG")
+        return
+    }
+
+    if req.op == OP_CLUSTER_STATUS {
+        if !req.payload.is_empty() {
+            let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.WireCorrupt)
+            return
+        }
+        let st: ClusterStatusReply = node.cluster_status()?
+        let _ = cnode_queue_client_frame(
+            mut node.clients[cidx],
+            node.config.auth_key,
+            OP_CLUSTER_STATUS,
+            STATUS_OK,
+            encode_cluster_status(st),
+        )
+        return
+    }
+
+    if req.op == OP_LOOKUP_ACCOUNT || req.op == OP_VERIFY_INVARIANTS {
+        // M4: Linearizable read guard in cluster mode.
+        if node.replica.status() != blood_vsr.ReplicaStatus.Normal || node.applied_op < node.replica.commit_num() {
+            let _ = cnode_queue_client_error(
+                mut node.clients[cidx],
+                node.config.auth_key,
+                req.op,
+                Error.Vsr(blood_vsr.Error.NotNormal),
+            )
+            return
+        }
+        if node.config.strict_reads && !node.is_primary() {
+            let hint: u64 = node.primary_id()
+            let _ = cnode_queue_client_error(
+                mut node.clients[cidx],
+                node.config.auth_key,
+                req.op,
+                Error.NotPrimary(hint),
+            )
+            return
+        }
+        let req_op: u8 = req.op
+        let reply: WireFrame = handle_wire_request(mut node.store, req) catch {
+            e => {
+                if e is Error.StorePoisoned {
+                    let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req_op, e)
+                    let _ = cnode_flush_client_tx(mut node.clients[cidx], now_ns)
+                    fail Error.StorePoisoned
+                }
+                let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req_op, e)
+                return
+            }
+        }
+        let _ = cnode_queue_client_frame(
+            mut node.clients[cidx],
+            node.config.auth_key,
+            reply.op,
+            reply.status,
+            reply.payload,
+        )
+        return
+    }
+
+    // Write operations require Normal Primary!
+    if req.op == OP_CREATE_ACCOUNTS || req.op == OP_POST_TRANSFERS || req.op == OP_EXPIRE_PENDING {
+        if !node.is_primary() {
+            let hint: u64 = node.primary_id()
+            let _ = cnode_queue_client_error(
+                mut node.clients[cidx],
+                node.config.auth_key,
+                req.op,
+                Error.NotPrimary(hint),
+            )
+            return
+        }
+
+        // C2: Primary assigns exact deterministic non-zero timestamps BEFORE VSR replication!
+        let base_ts: u64 = std.num.max(node.store.last_timestamp()?, node.next_propose_ts)
+        let new_propose_ts: u64 = base_ts
+
+        let cluster_op: ClusterOp = if req.op == OP_CREATE_ACCOUNTS {
+            let raw_accts: Vec<blood_ledger.Account> = decode_accounts_payload(req.payload) catch {
+                e => {
+                    let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, e)
+                    return
+                }
+            }
+            let stamped: Vec<blood_ledger.Account> = Vec.with_capacity(raw_accts.len())
+            for i in 0..raw_accts.len() {
+                let a: blood_ledger.Account = raw_accts[i]
+                if a.timestamp != 0 {
+                    let _ = cnode_queue_client_error(
+                        mut node.clients[cidx],
+                        node.config.auth_key,
+                        req.op,
+                        Error.ClientTimestampForbidden,
+                    )
+                    return
+                }
+                let ts: u64 = base_ts.checked_add(i + 1) catch {
+                    _ => {
+                        let _ = cnode_queue_client_error(
+                            mut node.clients[cidx],
+                            node.config.auth_key,
+                            req.op,
+                            Error.Ledger(blood_ledger.Error.Overflow),
+                        )
+                        return
+                    }
+                }
+                new_propose_ts = ts
+                stamped.push(blood_ledger.Account { timestamp: ts, ..a })
+            }
+            ClusterOp.CreateAccounts(stamped)
+        } else if req.op == OP_POST_TRANSFERS {
+            let raw_txs: Vec<blood_ledger.Transfer> = decode_transfers_payload(req.payload) catch {
+                e => {
+                    let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, e)
+                    return
+                }
+            }
+            let stamped: Vec<blood_ledger.Transfer> = Vec.with_capacity(raw_txs.len())
+            for i in 0..raw_txs.len() {
+                let t: blood_ledger.Transfer = raw_txs[i]
+                if t.timestamp != 0 {
+                    let _ = cnode_queue_client_error(
+                        mut node.clients[cidx],
+                        node.config.auth_key,
+                        req.op,
+                        Error.ClientTimestampForbidden,
+                    )
+                    return
+                }
+                if t.timeout > MAX_TRANSFER_TIMEOUT {
+                    let _ = cnode_queue_client_error(
+                        mut node.clients[cidx],
+                        node.config.auth_key,
+                        req.op,
+                        Error.TimeoutTooLarge,
+                    )
+                    return
+                }
+                let ts: u64 = base_ts.checked_add(i + 1) catch {
+                    _ => {
+                        let _ = cnode_queue_client_error(
+                            mut node.clients[cidx],
+                            node.config.auth_key,
+                            req.op,
+                            Error.Ledger(blood_ledger.Error.Overflow),
+                        )
+                        return
+                    }
+                }
+                new_propose_ts = ts
+                stamped.push(blood_ledger.Transfer { timestamp: ts, ..t })
+            }
+            ClusterOp.CreateTransfers(stamped)
+        } else {
+            if !req.payload.is_empty() {
+                let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.WireCorrupt)
+                return
+            }
+            let exp_ts: u64 = base_ts.checked_add(1) catch {
+                _ => {
+                    let _ = cnode_queue_client_error(
+                        mut node.clients[cidx],
+                        node.config.auth_key,
+                        req.op,
+                        Error.Ledger(blood_ledger.Error.Overflow),
+                    )
+                    return
+                }
+            }
+            new_propose_ts = exp_ts
+            ClusterOp.ExpirePending(exp_ts)
+        }
+
+        let encoded: Vec<u8> = encode_cluster_op(cluster_op) catch {
+            e => {
+                let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, e)
+                return
+            }
+        }
+        let payload_hash: u64 = cluster_payload_hash(encoded)
+        let client_token: u64 = node.clients[cidx].token
+        let vsr_cid: u64 = node.clients[cidx].vsr_client_id
+        let req_num: u64 = node.clients[cidx].next_vsr_req_num
+
+        // H5: Check payload store conflict BEFORE calling replica.client_request!
+        if node.payloads.lookup(vsr_cid, req_num) is .Some(existing) {
+            if existing != encoded {
+                let _ = cnode_queue_client_error(
+                    mut node.clients[cidx],
+                    node.config.auth_key,
+                    req.op,
+                    Error.Vsr(blood_vsr.Error.DuplicateClientConflict),
+                )
+                return
+            }
+        }
+
+        let envs: Vec<blood_vsr.Envelope> = node.replica.client_request(vsr_cid, req_num, payload_hash) catch {
+            e => {
+                let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.Vsr(e))
+                return
+            }
+        }
+        node.clients[cidx].next_vsr_req_num += 1
+        node.next_propose_ts = new_propose_ts
+        let assigned_op: u64 = node.replica.op_num()
+        node.payloads.put_raw(vsr_cid, req_num, move encoded)?
+
+        // C2: Durably fsync .vsr checkpoint BEFORE flushing Prepare to peers!
+        cnode_persist_vsr_if_dirty(mut node)?
+
+        node.clients[cidx].has_pending_write = true
+        node.pending_ops.push(PendingClientOp {
+            conn_token: client_token,
+            wire_op: req.op,
+            vsr_op: assigned_op,
+            submitted_ns: now_ns,
+        })
+        cnode_enqueue_envelopes(mut node, move envs, now_ns)?
+        return
+    }
+
+    let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, req.op, Error.UnsupportedOp(req.op))
+}
+
+priv fn cnode_process_client_rx(
+    mut node: LiveClusterNode,
+    cidx: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    while !node.clients[cidx].closing && !node.clients[cidx].has_pending_write {
+        if tx_queue_at_cap(node.clients[cidx].tx.len(), node.clients[cidx].tx_offset, MAX_TX_QUEUE_BYTES) {
+            return false
+        }
+        let step: ClientFramePop = pop_next_client_frame(
+            mut node.clients[cidx].rx,
+            mut node.clients[cidx].auth_session,
+            node.config.auth_key,
+            now_ns,
+            mut node.clients[cidx].frame_start_ns,
+        )
+        match step {
+            ClientFramePop.NeedMore => break
+            ClientFramePop.Corrupt => return false
+            ClientFramePop.AuthFailed => {
+                let _ = cnode_queue_client_error(mut node.clients[cidx], node.config.auth_key, 0u8, Error.AuthFailed)
+                node.clients[cidx].closing = true
+                break
+            }
+            ClientFramePop.Frame(req) => {
+                cnode_dispatch_client_request(mut node, cidx, req, now_ns)?
+                if reached_request_cap(node.clients[cidx].requests_served, node.config.max_requests_per_conn)
+                    && !node.clients[cidx].has_pending_write
+                {
+                    node.clients[cidx].closing = true
+                }
+            }
+        }
+    }
+    true
+}
+
+/// C3: Strict verify-before-mutate validation of attached payloads on an incoming `PeerEnvelope`.
+/// Returns `true` ONLY when:
+/// - Non-(`Prepare`/`DoViewChange`/`StartView`) messages carry ZERO attached payloads,
+/// - Every attached payload matches a log entry's `(client_id, request_num)` AND `payload_hash`,
+/// - No attached payload conflicts with an already stored payload or another attached payload, AND
+/// - For `Prepare`, the entry's payload is present and hash-verified (already stored OR attached).
+priv fn verify_peer_envelope_before_mutate(
+    payloads: ClusterPayloadStore,
+    penv: PeerEnvelope,
+) -> bool {
+    match penv.message {
+        blood_vsr.VsrMessage.Prepare { entry, .. } => {
+            if penv.payloads.len() > 1 {
+                return false
+            }
+            if penv.payloads.len() == 1 {
+                let ap: AttachedPayload = penv.payloads[0]
+                if ap.client_id != entry.client_id || ap.request_num != entry.request_num {
+                    return false
+                }
+                if cluster_payload_hash(ap.payload) != entry.payload_hash {
+                    return false
+                }
+                if payloads.lookup(ap.client_id, ap.request_num) is .Some(existing) {
+                    if existing != ap.payload {
+                        return false
+                    }
+                }
+                return true
+            }
+            // No attached payload: must already exist locally with matching hash!
+            if payloads.lookup(entry.client_id, entry.request_num) is .Some(existing) {
+                return cluster_payload_hash(existing) == entry.payload_hash
+            }
+            false
+        }
+        blood_vsr.VsrMessage.DoViewChange { log, .. } => {
+            verify_log_attached_payloads(payloads, log, penv.payloads)
+        }
+        blood_vsr.VsrMessage.StartView { log, .. } => {
+            verify_log_attached_payloads(payloads, log, penv.payloads)
+        }
+        _ => penv.payloads.is_empty()
+    }
+}
+
+priv fn verify_log_attached_payloads(
+    payloads: ClusterPayloadStore,
+    log: [blood_vsr.LogEntry],
+    attached: [AttachedPayload],
+) -> bool {
+    for i in 0..attached.len() {
+        let ap: AttachedPayload = attached[i]
+        let matched: bool = for k in 0..log.len() {
+            let e: blood_vsr.LogEntry = log[k]
+            if e.client_id == ap.client_id && e.request_num == ap.request_num {
+                if cluster_payload_hash(ap.payload) != e.payload_hash {
+                    return false
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return false
+        }
+        if payloads.lookup(ap.client_id, ap.request_num) is .Some(existing) {
+            if existing != ap.payload {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_valid_prepare_entry(view: u64, op: u64, entry: blood_vsr.LogEntry) -> bool {
+    op != 0 && entry.op == op && entry.view <= view
+}
+
+/// Pure C3 post-`step` predicate: returns `true` ONLY when `replica.step` accepted a valid
+/// `Prepare`/`Commit`/`StartView` for `view >= prev_view` from `primary_for_view(view)`.
+priv fn is_valid_primary_contact(
+    cfg: blood_vsr.ClusterConfig,
+    from_replica: u64,
+    msg_kind: u8,
+    msg_view: u64,
+    msg_op: u64,
+    msg_entry_valid: bool,
+    prev_status: blood_vsr.ReplicaStatus,
+    prev_view: u64,
+    prev_normal_view: u64,
+    prev_is_primary: bool,
+    prev_commit_num: u64,
+    out_nonempty: bool,
+    after_status: blood_vsr.ReplicaStatus,
+    after_view: u64,
+    after_normal_view: u64,
+) -> bool {
+    if msg_kind == 0u8 || msg_view < prev_view || from_replica != cfg.primary_for_view(msg_view) {
+        return false
+    }
+    if msg_kind == VSR_TAG_PREPARE {
+        return prev_status == blood_vsr.ReplicaStatus.Normal
+            && msg_view == prev_view
+            && prev_normal_view == prev_view
+            && !prev_is_primary
+            && msg_entry_valid
+            && (out_nonempty || msg_op <= prev_commit_num)
+    }
+    if msg_kind == VSR_TAG_COMMIT {
+        return prev_status == blood_vsr.ReplicaStatus.Normal
+            && msg_view == prev_view
+            && !prev_is_primary
+    }
+    if msg_kind == VSR_TAG_START_VIEW {
+        return after_status == blood_vsr.ReplicaStatus.Normal
+            && after_view == msg_view
+            && after_normal_view == msg_view
+    }
+    false
+}
+
+/// Pure C3 peer routing check.
+priv fn is_valid_peer_route(from: u64, to: u64, self_id: u64, replica_count: u64) -> bool {
+    to == self_id && from < replica_count && from != self_id
+}
+
+/// Pure H1 per-connection monotonic `seq` + `session_id` + `from_replica` binding check.
+priv fn check_peer_seq_and_session(
+    mut bound_from: Option<u64>,
+    mut bound_sess: u64,
+    mut last_seq: u64,
+    from: u64,
+    sess: u64,
+    seq: u64,
+) -> bool {
+    if seq == 0 || sess == 0 {
+        return false
+    }
+    match bound_from {
+        .None => {
+            bound_from = .Some(from)
+            bound_sess = sess
+            last_seq = seq
+            true
+        }
+        .Some(bf) => {
+            if from != bf || sess != bound_sess || seq <= last_seq {
+                return false
+            }
+            last_seq = seq
+            true
+        }
+    }
+}
+
+priv fn cnode_process_peer_rx(
+    mut node: LiveClusterNode,
+    pidx: u64,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Error } {
+    let require_auth: bool = node.config.auth_key.is_some()
+    let self_id: u64 = node.replica.replica_id()
+    let replica_count: u64 = node.config.replica_count
+
+    loop {
+        if node.store.is_poisoned() {
+            fail Error.StorePoisoned
+        }
+        if node.peer_in[pidx].rx.len() < PEER_HEADER_LEN {
+            break
+        }
+        let hdr: PeerHeaderInfo = match try validate_peer_header(
+            node.peer_in[pidx].rx.view_range(0, PEER_HEADER_LEN),
+            require_auth,
+        ) {
+            .Ok(h) => h
+            .Err(_) => return false
+        }
+        if node.peer_in[pidx].rx.len() < hdr.total_len {
+            break
+        }
+        let penv: PeerEnvelope = match try decode_peer_envelope(
+            node.peer_in[pidx].rx.view_range(0, hdr.total_len),
+            node.config.auth_key,
+        ) {
+            .Ok(p) => p
+            .Err(_) => return false
+        }
+        node.peer_in[pidx].rx.consume(hdr.total_len)
+        node.peer_in[pidx].frame_start_ns = if node.peer_in[pidx].rx.is_empty() { 0 } else { now_ns }
+
+        // C3: Immediately reject invalid routing before any state mutation!
+        if !is_valid_peer_route(penv.from_replica, penv.to_replica, self_id, replica_count) {
+            return false
+        }
+
+        // H1: Enforce per-connection monotonic seq & peer session_id binding (anti-replay).
+        if !check_peer_seq_and_session(
+            mut node.peer_in[pidx].bound_from_replica,
+            mut node.peer_in[pidx].bound_session_id,
+            mut node.peer_in[pidx].last_recv_seq,
+            penv.from_replica,
+            penv.session_id,
+            penv.seq,
+        ) {
+            return false
+        }
+        node.peer_in[pidx].authenticated = true
+
+        node.peer_frames_recv += 1
+
+        // C3: Verify ALL attached payloads & Prepare payload presence BEFORE mutating payloads or stepping replica!
+        if !verify_peer_envelope_before_mutate(node.payloads, penv) {
+            return false
+        }
+
+        for ap in move penv.payloads {
+            node.payloads.put_raw(ap.client_id, ap.request_num, move ap.payload)?
+        }
+
+        let prev_status: blood_vsr.ReplicaStatus = node.replica.status()
+        let prev_view: u64 = node.replica.view()
+        let prev_normal_view: u64 = node.replica.normal_view()
+        let prev_is_primary: bool = node.replica.is_primary()
+        let prev_commit_num: u64 = node.replica.commit_num()
+        let msg_kind: u8 = match penv.message {
+            blood_vsr.VsrMessage.Prepare { .. } => VSR_TAG_PREPARE
+            blood_vsr.VsrMessage.Commit { .. } => VSR_TAG_COMMIT
+            blood_vsr.VsrMessage.StartView { .. } => VSR_TAG_START_VIEW
+            _ => 0u8
+        }
+        let msg_view: u64 = match penv.message {
+            blood_vsr.VsrMessage.Prepare { view, .. } => view
+            blood_vsr.VsrMessage.Commit { view, .. } => view
+            blood_vsr.VsrMessage.StartView { view, .. } => view
+            _ => 0
+        }
+        let msg_op: u64 = match penv.message {
+            blood_vsr.VsrMessage.Prepare { op, .. } => op
+            _ => 0
+        }
+        let msg_entry_valid: bool = match penv.message {
+            blood_vsr.VsrMessage.Prepare { view, op, entry, .. } => {
+                is_valid_prepare_entry(view, op, entry)
+            }
+            _ => true
+        }
+
+        let vsr_env: blood_vsr.Envelope = blood_vsr.Envelope {
+            from: penv.from_replica,
+            to: penv.to_replica,
+            msg: penv.message,
+        }
+        let out_envs: Vec<blood_vsr.Envelope> = node.replica.step(vsr_env)
+
+        if is_valid_primary_contact(
+            node.replica.config(),
+            penv.from_replica,
+            msg_kind,
+            msg_view,
+            msg_op,
+            msg_entry_valid,
+            prev_status,
+            prev_view,
+            prev_normal_view,
+            prev_is_primary,
+            prev_commit_num,
+            !out_envs.is_empty(),
+            node.replica.status(),
+            node.replica.view(),
+            node.replica.normal_view(),
+        ) {
+            node.last_primary_contact_ns = now_ns
+        }
+
+        let view_installed: bool = is_view_installed(
+            prev_status,
+            prev_view,
+            node.replica.status(),
+            node.replica.view(),
+        )
+        if view_installed {
+            node.last_primary_contact_ns = now_ns
+            node.last_heartbeat_sent_ns = now_ns
+        }
+
+        // C2: Persist .vsr checkpoint BEFORE WAL apply and BEFORE emitting PrepareOk/DoViewChange/StartView!
+        cnode_persist_vsr_if_dirty(mut node)?
+
+        // C2: Apply committed ops to WAL BEFORE flushing outbound VSR envelopes (fail-closed if WAL poisons)!
+        let _ = cnode_apply_committed_to_wal(mut node, now_ns)?
+        cnode_persist_vsr_if_dirty(mut node)?
+
+        if view_installed {
+            cnode_sync_propose_ts(mut node)?
+        }
+
+        cnode_enqueue_envelopes(mut node, move out_envs, now_ns)?
+        cnode_fail_pending_not_primary(mut node, now_ns)
+    }
+    true
+}
+
+priv fn cnode_accept_clients(mut node: LiveClusterNode, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match try std.sys.Net.accept_nonblocking(node.client_listener) {
+            .Ok(fd) => {
+                if node.clients.len() >= node.config.max_clients {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let seq: u64 = node.next_client_token_seq
+                node.next_client_token_seq += 1
+                let token: u64 = (CLUSTER_TAG_CLIENT << CLUSTER_TAG_SHIFT) | (seq & CLUSTER_TAG_PAYLOAD_MASK)
+                let local_conn_seq: u64 = node.next_client_seq
+                node.next_client_seq += 1
+                let vsr_client_id: u64 = make_vsr_client_id(
+                    node.config.replica_id,
+                    node.replica.view(),
+                    local_conn_seq,
+                )
+                let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                    mut node.poller,
+                    fd.borrow(),
+                    std.sys.Token { raw: token },
+                    std.sys.Interest.of(.Readable),
+                )
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                node.clients.push(ClusterClientConn {
+                    token,
+                    vsr_client_id,
+                    fd: move fd,
+                    rx: std.bytes.Bytes.with_capacity(512),
+                    tx: std.bytes.Bytes.with_capacity(512),
+                    tx_offset: 0,
+                    last_activity_ns: now_ns,
+                    frame_start_ns: 0,
+                    requests_served: 0,
+                    next_vsr_req_num: 1,
+                    auth_session: AuthSession.new(),
+                    last_interest: .Some(std.sys.Interest.of(.Readable)),
+                    has_pending_write: false,
+                    closing: false,
+                    peer_eof: false,
+                })
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn cnode_find_oldest_unauth_peer_in(pins: [PeerInConn]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_ns: u64 = 0
+    for i in 0..pins.len() {
+        if !pins[i].authenticated {
+            if best_idx.is_none() || pins[i].connected_ns < best_ns {
+                best_idx = .Some(i)
+                best_ns = pins[i].connected_ns
+            }
+        }
+    }
+    best_idx
+}
+
+priv fn cnode_accept_peers(mut node: LiveClusterNode, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let max_peer_in: u64 = node.config.replica_count * 4
+    loop {
+        match try std.sys.Net.accept_nonblocking(node.peer_listener) {
+            .Ok(fd) => {
+                // C5: If peer_in is full, evict oldest unauthenticated peer_in before rejecting!
+                if node.peer_in.len() >= max_peer_in {
+                    if cnode_find_oldest_unauth_peer_in(node.peer_in) is .Some(evict_idx) {
+                        cnode_remove_peer_in(mut node, evict_idx, true)
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                }
+                let seq: u64 = node.next_peer_in_token_seq
+                node.next_peer_in_token_seq += 1
+                let token: u64 = (CLUSTER_TAG_PEER_IN << CLUSTER_TAG_SHIFT) | (seq & CLUSTER_TAG_PAYLOAD_MASK)
+                let reg: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                    mut node.poller,
+                    fd.borrow(),
+                    std.sys.Token { raw: token },
+                    std.sys.Interest.of(.Readable),
+                )
+                if reg is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                node.peer_in.push(PeerInConn {
+                    token,
+                    fd: move fd,
+                    rx: std.bytes.Bytes.with_capacity(1024),
+                    connected_ns: now_ns,
+                    last_activity_ns: now_ns,
+                    frame_start_ns: 0,
+                    authenticated: false,
+                    bound_from_replica: .None,
+                    bound_session_id: 0,
+                    last_recv_seq: 0,
+                    peer_eof: false,
+                })
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn cnode_finish_client_step(
+    mut node: LiveClusterNode,
+    tok: u64,
+    alive_in: bool,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if cnode_find_client(node.clients, tok) is .Some(cidx2) {
+        let alive: bool = alive_in
+        if alive {
+            alive = cnode_flush_client_tx(mut node.clients[cidx2], now_ns)
+        }
+        let tx_empty: bool = node.clients[cidx2].tx_offset == node.clients[cidx2].tx.len()
+        if !alive || ((node.clients[cidx2].closing || node.clients[cidx2].peer_eof) && tx_empty) {
+            cnode_remove_client(mut node, cidx2)
+            return false
+        }
+        if !cnode_sync_client_interest(mut node.poller, mut node.clients[cidx2]) {
+            cnode_remove_client(mut node, cidx2)
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Runs one non-blocking poll & timer tick on `LiveClusterNode` (up to `timeout_ns`).
+/// Drives client TCP I/O, inbound/outbound peer VSR TCP I/O, primary `Commit` heartbeats +
+/// uncommitted `Prepare` retransmission, backup view-change timeouts, WAL apply, quorum timeouts,
+/// and slowloris/idle connection eviction across both clients and `peer_in`.
+pub fn LiveClusterNode.step_once(
+    mut node: LiveClusterNode,
+    timeout_ns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if node.store.is_poisoned() {
+        fail Error.StorePoisoned
+    }
+    let _ = std.sys.Poll.wait(mut node.poller, mut node.events, .Some(timeout_ns)) catch {
+        e => fail Error.Io("$e")
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let ev_count: u64 = node.events.len()
+
+    for ei in 0..ev_count {
+        let ev: std.sys.PollEvent = node.events[ei]
+        let tok: u64 = ev.token.raw
+        let kind: u64 = tok >> CLUSTER_TAG_SHIFT
+
+        if kind == CLUSTER_TAG_LISTENER {
+            if tok == CLUSTER_TOKEN_CLIENT_LISTENER {
+                cnode_accept_clients(mut node, now_ns)
+            } else if tok == CLUSTER_TOKEN_PEER_LISTENER {
+                cnode_accept_peers(mut node, now_ns)
+            }
+            continue
+        }
+
+        if kind == CLUSTER_TAG_PEER_OUT {
+            let pid: u64 = tok & CLUSTER_TAG_PAYLOAD_MASK
+            if ev.error || ev.hangup {
+                cnode_reset_peer_out(mut node, pid, now_ns)
+                continue
+            }
+            if node.peer_out[pid].connecting && ev.writable {
+                let fin_ok: bool = if node.peer_out[pid].conn is .Some(fd) {
+                    (try std.sys.Net.connect_finish(fd)) is .Ok(_)
+                } else {
+                    false
+                }
+                if fin_ok {
+                    node.peer_out[pid].connecting = false
+                } else {
+                    cnode_reset_peer_out(mut node, pid, now_ns)
+                    continue
+                }
+            }
+            // H3: Probe readable outbound peer socket for EOF (0), unexpected bytes (>0), or error!
+            if ev.readable && !node.peer_out[pid].connecting {
+                let close_out: bool = if node.peer_out[pid].conn is .Some(fd) {
+                    let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+                    match try std.sys.Net.recv_upto(fd, mut probe, 1) {
+                        .Ok(_) => true
+                        .Err(ioe) => ioe.kind != std.sys.IoKind.WouldBlock
+                    }
+                } else {
+                    false
+                }
+                if close_out {
+                    cnode_reset_peer_out(mut node, pid, now_ns)
+                    continue
+                }
+            }
+            if ev.writable {
+                cnode_ensure_and_flush_peer(mut node, pid, now_ns)
+            }
+            continue
+        }
+
+        if kind == CLUSTER_TAG_PEER_IN {
+            if cnode_find_peer_in(node.peer_in, tok) is .Some(pidx) {
+                if ev.error {
+                    cnode_remove_peer_in(mut node, pidx, false)
+                    continue
+                }
+                let alive: bool = true
+                if ev.readable || ev.hangup {
+                    alive = cnode_drain_peer_rx(mut node.peer_in[pidx], now_ns)
+                    if alive {
+                        alive = cnode_process_peer_rx(mut node, pidx, now_ns)?
+                    }
+                }
+                if cnode_find_peer_in(node.peer_in, tok) is .Some(pidx2) {
+                    if !alive || node.peer_in[pidx2].peer_eof {
+                        cnode_remove_peer_in(mut node, pidx2, false)
+                    }
+                }
+            }
+            continue
+        }
+
+        if kind == CLUSTER_TAG_CLIENT {
+            if cnode_find_client(node.clients, tok) is .Some(cidx) {
+                if ev.error {
+                    cnode_remove_client(mut node, cidx)
+                    continue
+                }
+                let alive: bool = true
+                if !node.clients[cidx].closing && (ev.readable || ev.hangup) {
+                    alive = cnode_drain_client_rx(mut node.clients[cidx], now_ns)
+                    if alive {
+                        alive = cnode_process_client_rx(mut node, cidx, now_ns)?
+                    }
+                }
+                let _ = cnode_finish_client_step(mut node, tok, alive, now_ns)
+            }
+        }
+    }
+
+    // H5: Resume any buffered pipelined client frames whose in-flight write just completed!
+    let rci: u64 = 0
+    while rci < node.clients.len() {
+        if !node.clients[rci].closing
+            && !node.clients[rci].has_pending_write
+            && !node.clients[rci].rx.is_empty()
+        {
+            let tok: u64 = node.clients[rci].token
+            let alive: bool = cnode_process_client_rx(mut node, rci, now_ns)?
+            if cnode_finish_client_step(mut node, tok, alive, now_ns) {
+                rci += 1
+            }
+        } else {
+            rci += 1
+        }
+    }
+
+    // Retry flushing any pending outbound peer buffers whose backoff elapsed.
+    for pid in 0..node.peer_out.len() {
+        if node.peer_out[pid].tx_offset != node.peer_out[pid].tx.len() {
+            cnode_ensure_and_flush_peer(mut node, pid, now_ns)
+        }
+    }
+
+    // Clock-driven VSR heartbeats, uncommitted Prepare retransmission (C4), and view-change timers.
+    let hb_ns: u64 = node.config.heartbeat_ms * 1_000_000
+    let vc_ns: u64 = node.config.view_change_timeout_ms * 1_000_000
+    if node.replica.status() == blood_vsr.ReplicaStatus.Normal {
+        if node.replica.is_primary() {
+            if is_deadline_elapsed(now_ns, node.last_heartbeat_sent_ns, hb_ns) {
+                let retr: Vec<blood_vsr.Envelope> = node.replica.retransmit_uncommitted()
+                cnode_enqueue_envelopes(mut node, move retr, now_ns)?
+                let hb: Vec<blood_vsr.Envelope> = node.replica.heartbeat_commit()
+                cnode_enqueue_envelopes(mut node, move hb, now_ns)?
+                node.last_heartbeat_sent_ns = now_ns
+            }
+        } else {
+            if is_deadline_elapsed(now_ns, node.last_primary_contact_ns, vc_ns) {
+                let next_view: u64 = node.replica.view() + 1
+                let vc_res: Result<Vec<blood_vsr.Envelope>, blood_vsr.Error> = try node.replica.start_view_change(next_view)
+                if vc_res is .Ok(vc_envs) {
+                    cnode_persist_vsr_if_dirty(mut node)?
+                    cnode_enqueue_envelopes(mut node, move vc_envs, now_ns)?
+                    node.last_primary_contact_ns = now_ns
+                    node.last_vc_rebroadcast_ns = now_ns
+                }
+            }
+        }
+    } else {
+        if is_deadline_elapsed(now_ns, node.last_vc_rebroadcast_ns, hb_ns) {
+            let rebroadcast: Vec<blood_vsr.Envelope> = Vec.with_capacity(node.config.replica_count)
+            for pid in 0..node.config.replica_count {
+                if pid != node.replica.replica_id() {
+                    rebroadcast.push(blood_vsr.Envelope {
+                        from: node.replica.replica_id(),
+                        to: pid,
+                        msg: blood_vsr.VsrMessage.StartViewChange {
+                            view: node.replica.view(),
+                            replica_id: node.replica.replica_id(),
+                        },
+                    })
+                }
+            }
+            cnode_enqueue_envelopes(mut node, move rebroadcast, now_ns)?
+            node.last_vc_rebroadcast_ns = now_ns
+        }
+        if is_deadline_elapsed(now_ns, node.last_primary_contact_ns, vc_ns * 2) {
+            let next_view: u64 = node.replica.view() + 1
+            let vc_res: Result<Vec<blood_vsr.Envelope>, blood_vsr.Error> = try node.replica.start_view_change(next_view)
+            if vc_res is .Ok(vc_envs) {
+                cnode_persist_vsr_if_dirty(mut node)?
+                cnode_enqueue_envelopes(mut node, move vc_envs, now_ns)?
+                node.last_primary_contact_ns = now_ns
+                node.last_vc_rebroadcast_ns = now_ns
+            }
+        }
+    }
+
+    let (write_timeout_ns, idle_limit_ns, frame_limit_ns) = effective_cluster_timeouts_ns(node.config)
+
+    // H5: Quorum timeout on pending writes BEFORE idle client disconnect!
+    let pi: u64 = 0
+    while pi < node.pending_ops.len() {
+        if is_deadline_elapsed(now_ns, node.pending_ops[pi].submitted_ns, write_timeout_ns) {
+            let p: PendingClientOp = match try node.pending_ops.swap_remove(pi) {
+                .Ok(item) => item
+                .Err(_) => break
+            }
+            if cnode_find_client(node.clients, p.conn_token) is .Some(cidx) {
+                node.clients[cidx].has_pending_write = false
+                let _ = cnode_queue_client_error(
+                    mut node.clients[cidx],
+                    node.config.auth_key,
+                    p.wire_op,
+                    Error.ClusterTimeout,
+                )
+                let _ = cnode_finish_client_step(mut node, p.conn_token, true, now_ns)
+            }
+        } else {
+            pi += 1
+        }
+    }
+
+    // Evict idle / trickle-slowloris client connections cleanly (M3).
+    let ci: u64 = 0
+    while ci < node.clients.len() {
+        let idle_expired: bool = is_deadline_elapsed(now_ns, node.clients[ci].last_activity_ns, idle_limit_ns)
+        let fstart_ns: u64 = node.clients[ci].frame_start_ns
+        let frame_expired: bool = fstart_ns != 0 && is_deadline_elapsed(now_ns, fstart_ns, frame_limit_ns)
+        if idle_expired || frame_expired {
+            cnode_remove_client(mut node, ci)
+        } else {
+            ci += 1
+        }
+    }
+
+    // C5 + M3: Evict unauthenticated / idle / slowloris inbound peer connections!
+    let peer_unauth_limit_ns: u64 = if idle_limit_ns != 0 {
+        idle_limit_ns
+    } else {
+        DEFAULT_IDLE_TIMEOUT_MS * 1_000_000
+    }
+    let peer_auth_idle_ns: u64 = std.num.max(peer_unauth_limit_ns, vc_ns * 4)
+    let p_idx: u64 = 0
+    while p_idx < node.peer_in.len() {
+        if should_evict_peer_in(
+            node.peer_in[p_idx].authenticated,
+            node.peer_in[p_idx].connected_ns,
+            node.peer_in[p_idx].last_activity_ns,
+            node.peer_in[p_idx].frame_start_ns,
+            now_ns,
+            peer_unauth_limit_ns,
+            peer_auth_idle_ns,
+            frame_limit_ns,
+        ) {
+            cnode_remove_peer_in(mut node, p_idx, true)
+        } else {
+            p_idx += 1
+        }
+    }
+}
+
+/// Runs `LiveClusterNode` continuously, printing `banner` ONLY after listeners and WAL are open.
+pub fn run_live_cluster_node_with_banner(
+    data_path: str,
+    config: LiveClusterConfig,
+    banner_prefix: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let node: LiveClusterNode = LiveClusterNode.open(data_path, std.os.SyncMode.Stable, config)?
+    defer node.close_quiet()
+    let _ = node.verify_invariants()?
+    let line: str = "${banner_prefix} replica=${node.replica_id()} view=${node.view()} client=127.0.0.1:${node.client_port()} peer=127.0.0.1:${node.peer_port()} wal=${node.wal_path()}\n"
+    std.sys.Stdio.write_out(line) catch { e => fail Error.Io("$e") }
+    loop {
+        node.step_once(POLL_SLICE_NS)?
+    }
+}

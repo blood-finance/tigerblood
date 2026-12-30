@@ -101,7 +101,7 @@ pub fn handle_wire_request(
         let now_ts: u64 = store.last_timestamp()?.checked_add(1) catch {
             _ => fail Error.Ledger(blood_ledger.Error.Overflow)
         }
-        let expired: u64 = store.expire_pending(now_ts)?
+        let expired: u64 = store.expire_pending_if_active(now_ts)?
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
         out.push_u64_le(expired)
         return WireFrame {
@@ -110,11 +110,33 @@ pub fn handle_wire_request(
             payload: std.bytes.Bytes.into_vec(move out),
         }
     }
+    if req.op == OP_CLUSTER_STATUS {
+        if !req.payload.is_empty() {
+            fail Error.WireCorrupt
+        }
+        let seq: u64 = store.last_seq()
+        let accts: u64 = store.account_count()?
+        let st: ClusterStatusReply = ClusterStatusReply {
+            replica_id: 0,
+            view: 0,
+            status_tag: replica_status_to_tag(blood_vsr.ReplicaStatus.Normal),
+            op_num: seq,
+            commit_num: seq,
+            applied_op: seq,
+            account_count: accts,
+            primary_id: 0,
+        }
+        return WireFrame {
+            op: OP_CLUSTER_STATUS,
+            status: STATUS_OK,
+            payload: encode_cluster_status(st),
+        }
+    }
     fail Error.UnsupportedOp(req.op)
 }
 
 /// Maps internal server errors to opaque bounded wire error strings (never leaks host paths).
-priv fn opaque_wire_error(e: Error) -> str {
+pub fn opaque_wire_error(e: Error) -> str {
     match e {
         .StorePoisoned => "ERR_STORAGE_POISONED"
         .Io(_) => "ERR_STORAGE_UNAVAILABLE"
@@ -125,6 +147,8 @@ priv fn opaque_wire_error(e: Error) -> str {
         .WireTruncated => "ERR_WIRE_TRUNCATED"
         .WirePayloadTooLarge => "ERR_PAYLOAD_TOO_LARGE"
         .WireChecksumMismatch => "ERR_CHECKSUM_MISMATCH"
+        .AuthFailed => "ERR_AUTH_FAILED"
+        .NotPrimary(pid) => "ERR_NOT_PRIMARY:$pid"
         .UnsupportedOp(_) => "ERR_UNSUPPORTED_OP"
         .Ledger(_) => "ERR_LEDGER_REJECTED"
         .Vsr(_) => "ERR_CLUSTER_CONSENSUS"
@@ -132,6 +156,7 @@ priv fn opaque_wire_error(e: Error) -> str {
         .PayloadHashMismatch(_) => "ERR_PAYLOAD_MISMATCH"
         .ClusterDivergence(_) => "ERR_CLUSTER_DIVERGENCE"
         .LivenessViolation(_) => "ERR_LIVENESS_VIOLATION"
+        .ClusterTimeout => "ERR_CLUSTER_TIMEOUT"
         .RemoteError(_) => "ERR_REMOTE"
         .VoprViolation(_) => "ERR_INTERNAL"
         .InvalidArgs(_) => "ERR_INVALID_ARGS"
@@ -146,8 +171,9 @@ priv fn recv_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64) needs { std
         let got: u64 = std.sys.Net.recv_upto(fd, mut into, remain) catch {
             e => fail Error.Io("$e")
         }
-        if got == 0 {
-            fail Error.WireTruncated
+        match got {
+            0 => fail Error.WireTruncated
+            _ => {}
         }
     }
 }
@@ -281,4 +307,66 @@ pub fn tcp_roundtrip(fd: std.os.Fd, op: u8, payload: Vec<u8>) -> WireFrame needs
         fail Error.RemoteError(reason)
     }
     reply
+}
+
+/// Sends one authenticated `TGB2` frame over a TCP socket.
+pub fn send_auth_wire_frame(
+    fd: std.os.Fd,
+    op: u8,
+    status: u8,
+    direction: u8,
+    seq: u64,
+    payload: [u8],
+    key: [u8; 32],
+) needs { std.sys.Net } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 64)
+    encode_auth_wire_frame(op, status, direction, seq, payload, key, mut out)?
+    std.sys.Net.send(fd, out) catch { e => fail Error.Io("$e") }
+}
+
+/// Reads and verifies one authenticated `TGB2` frame from a TCP socket.
+/// Returns `.None` on clean EOF before the header begins.
+pub fn recv_auth_wire_frame(
+    fd: std.os.Fd,
+    expected_direction: u8,
+    key: [u8; 32],
+) -> Option<AuthWireFrame> needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let first: u64 = std.sys.Net.recv_upto(fd, mut buf, WIRE2_HEADER_LEN) catch {
+        e => fail Error.Io("$e")
+    }
+    if first == 0 {
+        return .None
+    }
+    if first < WIRE2_HEADER_LEN {
+        recv_exact(fd, mut buf, WIRE2_HEADER_LEN - first)?
+    }
+    let payload_len: u64 = validate_auth_wire_header(buf.view_range(0, WIRE2_HEADER_LEN))?
+    recv_exact(fd, mut buf, payload_len + WIRE2_TAG_LEN)?
+    .Some(decode_auth_wire_frame(buf, expected_direction, key)?)
+}
+
+/// Authenticated `TGB2` TCP client roundtrip with per-session monotonic anti-replay `seq`.
+pub fn tcp_roundtrip_auth(
+    fd: std.os.Fd,
+    mut session: AuthSession,
+    key: [u8; 32],
+    op: u8,
+    payload: Vec<u8>,
+) -> WireFrame needs { std.sys.Net } fails { Error } {
+    let send_seq: u64 = session.take_send_seq()?
+    send_auth_wire_frame(fd, op, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, send_seq, payload, key)?
+    let reply: AuthWireFrame = match recv_auth_wire_frame(fd, AUTH_DIR_SERVER_TO_CLIENT, key)? {
+        .Some(f) => f
+        .None => fail Error.WireTruncated
+    }
+    session.check_recv_seq(reply.seq)?
+    if reply.op != op {
+        fail Error.WireCorrupt
+    }
+    if reply.status != STATUS_OK {
+        let reason: str = std.text.from_utf8(reply.payload) catch { _ => fail Error.WireCorrupt }
+        fail Error.RemoteError(reason)
+    }
+    WireFrame { op: reply.op, status: reply.status, payload: reply.payload }
 }

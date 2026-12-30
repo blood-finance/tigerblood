@@ -115,3 +115,84 @@ pub fn bench_cluster_commit_50_transfers(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+/// Benchmarks `TGB2` HMAC-SHA256 authenticated wire frame encode + constant-time verify + decode (10 transfers/frame).
+pub fn bench_tgb2_hmac_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [0x5Au8; 32]
+    let batch: Vec<blood_ledger.Transfer> = []
+    for i in 0..10 {
+        let id: u64 = i + 1
+        batch.push(blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(id),
+            blood_ledger.U128.from_u64(1),
+            blood_ledger.U128.from_u64(2),
+            blood_ledger.U128.from_u64(1000 + i),
+            840u32,
+            1u16,
+            0,
+        ))
+    }
+    let payload: Vec<u8> = match try encode_transfers_payload(batch) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return 0 }
+    }
+    let acc: u64 = 0
+    let seq: u64 = 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    while b.step() {
+        out.clear()
+        match try encode_auth_wire_frame(OP_POST_TRANSFERS, STATUS_OK, AUTH_DIR_CLIENT_TO_SERVER, seq, payload, key, mut out) {
+            .Ok(_) => match try decode_auth_wire_frame(out, AUTH_DIR_CLIENT_TO_SERVER, key) {
+                .Ok(f) => { acc += f.payload.len() }
+                .Err(_) => { assert false }
+            }
+            .Err(_) => { assert false }
+        }
+        seq += 1
+    }
+    acc.black_box()
+}
+
+/// Benchmarks `TBPR` peer-to-peer VSR `Prepare` + attached payload + CRC-32 + HMAC-SHA256 encode/decode roundtrip.
+pub fn bench_peer_wire_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [0xA5u8; 32]
+    let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(5_000),
+        840u32,
+        1u16,
+        0,
+    )
+    let raw_op: Vec<u8> = match try encode_cluster_op(ClusterOp.CreateTransfers([tx])) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return 0 }
+    }
+    let entry: blood_vsr.LogEntry = blood_vsr.LogEntry {
+        op: 42,
+        view: 0,
+        client_id: 7,
+        request_num: 99,
+        payload_hash: cluster_payload_hash(raw_op),
+    }
+    let env: PeerEnvelope = PeerEnvelope {
+        from_replica: 0,
+        to_replica: 1,
+        message: blood_vsr.VsrMessage.Prepare { view: 0, op: 42, commit: 41, entry },
+        payloads: [AttachedPayload { client_id: 7, request_num: 99, payload: raw_op }],
+    }
+    let acc: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    while b.step() {
+        out.clear()
+        match try encode_peer_envelope(env, .Some(key), mut out) {
+            .Ok(_) => match try decode_peer_envelope(out, .Some(key)) {
+                .Ok(dec) => { acc += dec.payloads.len() }
+                .Err(_) => { assert false }
+            }
+            .Err(_) => { assert false }
+        }
+    }
+    acc.black_box()
+}
