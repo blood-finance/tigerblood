@@ -113,6 +113,8 @@ pub fn decode_wire_frame(data: [u8]) -> WireFrame fails { Error } {
 }
 
 /// Encodes an account batch as `[count: u32 LE][32B account * count]` (preserves flags & timestamps).
+/// Rejects accounts with nonzero opening balances (`Error.Ledger(InitialBalancesMustBeZero)`) so
+/// wire/cluster serialization never silently discards balances that direct ledger execution rejects.
 pub fn encode_accounts_payload(batch: [blood_ledger.Account]) -> Vec<u8> fails { Error } {
     if batch.len() > blood_ledger.WAL_MAX_BATCH_ITEMS {
         fail Error.BatchTooLarge
@@ -121,6 +123,13 @@ pub fn encode_accounts_payload(batch: [blood_ledger.Account]) -> Vec<u8> fails {
     out.push_u32_le(batch.len().to_u32())
     for i in 0..batch.len() {
         let a: blood_ledger.Account = batch[i]
+        if !a.debits_pending.is_zero()
+            || !a.debits_posted.is_zero()
+            || !a.credits_pending.is_zero()
+            || !a.credits_posted.is_zero()
+        {
+            fail Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero)
+        }
         blood_ledger.U128.write_le_into(a.id, mut out)
         out.push_u32_le(a.ledger)
         out.push_u16_le(a.code)

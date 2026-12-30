@@ -233,6 +233,17 @@ pub fn run_cluster_vopr(config: ClusterVoprConfig) -> ClusterVoprReport fails { 
         }
 
         // 6. Generate realistic accounting workload every 3 ticks when a normal primary is online.
+        if tick > 0 && (tick % 40) == 20 && cluster.find_normal_primary().is_some() {
+            // Exercise conflicting duplicate (client_id, request_num) rejection without mutating committed payloads.
+            let conflict_res: Result<Vec<blood_vsr.Envelope>, Error> = try cluster.submit_batch(ClusterBatch {
+                client_id: 1,
+                request_num: 1,
+                op: ClusterOp.ExpirePending(999_999),
+            })
+            if conflict_res != .Err(Error.Vsr(blood_vsr.Error.DuplicateClientConflict)) {
+                fail Error.VoprViolation("conflicting duplicate (client_id, request_num) was not rejected")
+            }
+        }
         if tick > 0 && (tick % 3) == 0 && cluster.find_normal_primary().is_some() {
             let op_kind: u64 = rng.pick(7)
             let cid: u64 = rng.pick(4) + 1

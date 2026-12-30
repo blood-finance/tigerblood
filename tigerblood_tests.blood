@@ -653,7 +653,7 @@ test "Payload hash mismatch tamper detection, missing payload, and invariant div
     // Tampered payload bytes -> Error.PayloadHashMismatch(1) and ledger untouched!
     let tampered_store: ClusterPayloadStore = ClusterPayloadStore.new()
     let tampered_bytes: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(999))?
-    tampered_store.put_raw(1, 1, move tampered_bytes)
+    tampered_store.put_raw(1, 1, move tampered_bytes)?
     assert (try apply_committed(mut cluster.nodes[0], tampered_store)) == .Err(Error.PayloadHashMismatch(1))
     assert cluster.nodes[0].applied_op == 0 && cluster.nodes[0].ledger.account_count() == 0
 
@@ -789,4 +789,413 @@ test "Cluster VOPR seeded 3-node and 5-node VSR+Ledger fault sweep proves safety
     assert rep.final_commit_num == rep.total_ops_committed
     assert rep.transfers_applied >= 1
     assert rep.ledger_total_volume > blood_ledger.WIDE_ZERO
+}
+
+// =============================================================================
+// 4. Hardening Regression Tests (Astra + Fable Audit Probes)
+// =============================================================================
+
+test "Hardening 1: conflicting resubmit preserves committed payload and crash recovery stays intact" {
+    // Direct ClusterPayloadStore insert-if-absent contract
+    let store: ClusterPayloadStore = ClusterPayloadStore.new()
+    let h1: u64 = store.put(1, 2, ClusterOp.ExpirePending(10))?
+    // Identical bytes are an idempotent no-op
+    assert store.put(1, 2, ClusterOp.ExpirePending(10))? == h1
+    // Differing bytes MUST fail DuplicateClientConflict without overwriting
+    assert (try store.put(1, 2, ClusterOp.ExpirePending(4))) == .Err(Error.Vsr(blood_vsr.Error.DuplicateClientConflict))
+    let stored_bytes: Vec<u8> = store.lookup(1, 2) ?? fail Error.PayloadMissing(2)
+    assert decode_cluster_op(stored_bytes)? == ClusterOp.ExpirePending(10)
+
+    // Full 3-node cluster probe: commit op 1 (accounts) and op 2 (client=1, req=2, transfer),
+    // attempt conflicting resubmit (client=1, req=2, ExpirePending(4)), then crash & recover!
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let m1: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m1)?
+
+    let tx1: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(500), 840u32, 1u16, 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([tx1]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m2)?
+    assert cluster.nodes[0].applied_op == 2
+
+    // Invalid client_id=0 fails before polluting c.payloads
+    assert (try cluster.submit_batch(ClusterBatch {
+        client_id: 0, request_num: 9, op: ClusterOp.ExpirePending(99),
+    })) == .Err(Error.Vsr(blood_vsr.Error.InvalidClientId))
+    assert cluster.payloads.lookup(0, 9).is_none()
+
+    // Conflicting resubmit on (client=1, req=2) with ExpirePending(4) fails cleanly!
+    assert (try cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.ExpirePending(4),
+    })) == .Err(Error.Vsr(blood_vsr.Error.DuplicateClientConflict))
+
+    // Idempotent identical resubmit on (client=1, req=2) succeeds with empty envelopes
+    assert cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([tx1]),
+    })?.is_empty()
+
+    // Pre-existing payload conflict (e.g. uncommitted op truncated across view change) rejected before primary mutates op_num!
+    let _ = cluster.payloads.put(9, 1, ClusterOp.ExpirePending(77))?
+    let op_before: u64 = cluster.nodes[0].replica.op_num()
+    assert (try cluster.submit_batch(ClusterBatch {
+        client_id: 9, request_num: 1, op: ClusterOp.ExpirePending(88),
+    })) == .Err(Error.Vsr(blood_vsr.Error.DuplicateClientConflict))
+    assert cluster.nodes[0].replica.op_num() == op_before
+
+    // Crash and recover primary (node 0): replays ops 1..2 with ZERO PayloadHashMismatch!
+    crash_node(mut cluster.nodes[0])
+    let rec: ClusterApplyStats = recover_node(mut cluster.nodes[0], cluster.payloads)?
+    assert rec.ops_applied == 2 && rec.transfers_applied == 1
+    assert cluster.nodes[0].applied_op == 2
+    cluster.verify_invariants()?
+}
+
+test "Hardening 2: atomic recover_node stays crashed and unselectable on PayloadMissing" {
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let m1: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m1)?
+
+    let tx1: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(500), 840u32, 1u16, 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([tx1]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m2)?
+    assert cluster.find_normal_primary() == .Some(0)
+
+    // Crash primary (node 0) and attempt recovery with payload #2 missing!
+    crash_node(mut cluster.nodes[0])
+    let partial_payloads: ClusterPayloadStore = ClusterPayloadStore.new()
+    let _ = partial_payloads.put(1, 1, ClusterOp.CreateAccounts([a1, a2]))?
+
+    assert (try recover_node(mut cluster.nodes[0], partial_payloads)) == .Err(Error.PayloadMissing(2))
+    // Node 0 MUST stay crashed, Recovering, applied_op == 0, empty ledger, and unselectable as primary!
+    assert cluster.nodes[0].crashed
+    assert cluster.nodes[0].replica.status() == blood_vsr.ReplicaStatus.Recovering
+    assert cluster.nodes[0].applied_op == 0
+    assert cluster.nodes[0].ledger.account_count() == 0
+    assert cluster.nodes[0].wal_frames.is_empty()
+    assert cluster.find_normal_primary().is_none()
+    cluster.verify_invariants()?
+
+    // Recovering with complete payloads succeeds atomically and restores primary!
+    let rec: ClusterApplyStats = recover_node(mut cluster.nodes[0], cluster.payloads)?
+    assert rec.ops_applied == 2 && !cluster.nodes[0].crashed && cluster.nodes[0].applied_op == 2
+    assert cluster.find_normal_primary() == .Some(0)
+    cluster.verify_invariants()?
+}
+
+test "Hardening 3: timestamp exhaustion and excessive transfer timeouts never wedge cluster consensus" {
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+
+    // Op 1: ExpirePending(u64.MAX - 1) advances last_timestamp to u64.MAX - 1
+    let m1: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.ExpirePending(std.u64.MAX - 1),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m1)?
+    assert cluster.nodes[0].applied_op == 1
+    assert cluster.nodes[0].ledger.last_timestamp() == std.u64.MAX - 1
+
+    // Op 2: CreateAccounts([a1(ts=0), a2(ts=0)]) overflows base_ts + 2 -> deterministic business rejection, NO wedge!
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let st2: ClusterApplyStats = cluster_deliver_and_apply(mut cluster, move m2)?
+    assert st2.ops_applied == 3 && st2.accounts_applied == 0 && st2.accounts_rejected == 6
+
+    // Op 3: ExpirePending(u64.MAX) advances cleanly to last_timestamp == u64.MAX!
+    let m3: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 3, op: ClusterOp.ExpirePending(std.u64.MAX),
+    })?
+    let st3: ClusterApplyStats = cluster_deliver_and_apply(mut cluster, move m3)?
+    assert st3.ops_applied == 3
+    for i in 0..3 {
+        assert cluster.nodes[i].applied_op == 3
+        assert cluster.nodes[i].ledger.last_timestamp() == std.u64.MAX
+    }
+
+    // Op 4: CreateTransfers([tx(ts=0)]) at u64.MAX deterministically rejects without wedging!
+    let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(100), 840u32, 1u16, 0,
+    )
+    let m4: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 4, op: ClusterOp.CreateTransfers([tx]),
+    })?
+    let st4: ClusterApplyStats = cluster_deliver_and_apply(mut cluster, move m4)?
+    assert st4.ops_applied == 3 && st4.transfers_applied == 0 && st4.transfers_rejected == 3
+
+    // Op 5: ExpirePending(0) at u64.MAX deterministically no-ops without wedging!
+    let m5: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 5, op: ClusterOp.ExpirePending(0),
+    })?
+    let st5: ClusterApplyStats = cluster_deliver_and_apply(mut cluster, move m5)?
+    assert st5.ops_applied == 3
+    for i in 0..3 {
+        assert cluster.nodes[i].applied_op == 5
+        assert cluster.nodes[i].transfers_rejected == 1
+    }
+
+    // Survives crash & full replay recovery cleanly!
+    crash_node(mut cluster.nodes[1])
+    let rec: ClusterApplyStats = recover_node(mut cluster.nodes[1], cluster.payloads)?
+    assert rec.ops_applied == 5 && cluster.nodes[1].applied_op == 5
+    cluster.verify_invariants()?
+
+    // Also verify MAX_TRANSFER_TIMEOUT parity on cluster transfers:
+    // exact MAX_TRANSFER_TIMEOUT succeeds; MAX_TRANSFER_TIMEOUT + 1 deterministically rejects without halting!
+    let c2: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let bm: Vec<blood_vsr.Envelope> = c2.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut c2, move bm)?
+
+    let ok_hold: blood_ledger.Transfer = blood_ledger.Transfer {
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+        timeout: MAX_TRANSFER_TIMEOUT,
+        ..tx
+    }
+    let hm1: Vec<blood_vsr.Envelope> = c2.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([ok_hold]),
+    })?
+    let hst1: ClusterApplyStats = cluster_deliver_and_apply(mut c2, move hm1)?
+    assert hst1.transfers_applied == 3 && hst1.transfers_rejected == 0
+
+    let bad_hold: blood_ledger.Transfer = blood_ledger.Transfer {
+        id: blood_ledger.U128.from_u64(11),
+        timeout: MAX_TRANSFER_TIMEOUT + 1,
+        ..ok_hold
+    }
+    let hm2: Vec<blood_vsr.Envelope> = c2.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 3, op: ClusterOp.CreateTransfers([bad_hold]),
+    })?
+    let hst2: ClusterApplyStats = cluster_deliver_and_apply(mut c2, move hm2)?
+    assert hst2.ops_applied == 3 && hst2.transfers_applied == 0 && hst2.transfers_rejected == 3
+    for i in 0..3 {
+        assert c2.nodes[i].applied_op == 3
+        assert c2.nodes[i].ledger.get_transfer(blood_ledger.U128.from_u64(11)).is_none()
+    }
+    c2.verify_invariants()?
+}
+
+test "Hardening 4: nonzero opening balances rejected before encoding linked accounts" {
+    let base: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    // All 4 individual nonzero opening balance fields rejected by encode_accounts_payload / encode_cluster_op!
+    assert (try encode_cluster_op(ClusterOp.CreateAccounts([
+        blood_ledger.Account { debits_pending: blood_ledger.U128.from_u64(1), ..base }
+    ]))) == .Err(Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero))
+    assert (try encode_cluster_op(ClusterOp.CreateAccounts([
+        blood_ledger.Account { debits_posted: blood_ledger.U128.from_u64(1), ..base }
+    ]))) == .Err(Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero))
+    assert (try encode_cluster_op(ClusterOp.CreateAccounts([
+        blood_ledger.Account { credits_pending: blood_ledger.U128.from_u64(1), ..base }
+    ]))) == .Err(Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero))
+    assert (try encode_cluster_op(ClusterOp.CreateAccounts([
+        blood_ledger.Account { credits_posted: blood_ledger.U128.from_u64(100), ..base }
+    ]))) == .Err(Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero))
+
+    // Astra probe: linked accounts [A(credits_posted=100), B] rejected cleanly without creating either account!
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let acct_a: blood_ledger.Account = blood_ledger.Account {
+        flags: blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_LINKED),
+        credits_posted: blood_ledger.U128.from_u64(100),
+        ..base
+    }
+    let acct_b: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    assert (try cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([acct_a, acct_b]),
+    })) == .Err(Error.Ledger(blood_ledger.Error.InitialBalancesMustBeZero))
+
+    for i in 0..3 {
+        assert cluster.nodes[i].ledger.account_count() == 0
+        assert cluster.nodes[i].replica.op_num() == 0
+    }
+    cluster.verify_invariants()?
+}
+
+test "Hardening 5 & 6: missing WAL suffix and transfer ID or pending state divergence caught by invariants" {
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let m1: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m1)?
+
+    let tx10: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(100), 840u32, 1u16, 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([tx10]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m2)?
+    assert cluster.nodes[1].wal_frames.len() == 2
+    cluster.verify_invariants()?
+
+    // Probe 5A: Popping final frame from nodes[1].wal_frames caught immediately!
+    let popped: Vec<u8> = cluster.nodes[1].wal_frames.pop() catch { _ => fail Error.WireTruncated }
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+
+    // Probe 5B: Even if wal_seq & wal_crc are forged to match the shortened chain on nodes[1],
+    // pairwise equal-applied_op WAL length check still catches it!
+    let saved_seq: u64 = cluster.nodes[1].wal_seq
+    let saved_crc: u32 = cluster.nodes[1].wal_crc
+    let frame0_dec: blood_ledger.DecodedFrame = blood_ledger.decode_frame(cluster.nodes[1].wal_frames[0], 0) catch {
+        e => fail Error.Ledger(e)
+    }
+    cluster.nodes[1].wal_seq = 1
+    cluster.nodes[1].wal_crc = frame0_dec.crc
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+
+    // Restore nodes[1].wal_frames, wal_seq, wal_crc
+    cluster.nodes[1].wal_frames.push(move popped)
+    cluster.nodes[1].wal_seq = saved_seq
+    cluster.nodes[1].wal_crc = saved_crc
+    cluster.verify_invariants()?
+
+    // Probe 5C: Trailing garbage byte appended to a valid WAL frame caught by next_offset check!
+    cluster.nodes[1].wal_frames[0].push(0u8)
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    let _ = cluster.nodes[1].wal_frames[0].pop() catch { _ => fail Error.WireTruncated }
+
+    // Probe 5D: Valid WAL frame with ONLY bad seq (99, valid prev_crc) AND ONLY bad prev_crc (valid seq=2),
+    // with wal_crc forged to match the frame CRC -> kills every || clause in WAL chain validation!
+    let saved_f1: Vec<u8> = cluster.nodes[1].wal_frames[1].clone()
+    let bad_seq_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad_seq_crc: u32 = blood_ledger.encode_expire_pending_frame(99, 99, frame0_dec.crc, mut bad_seq_buf) catch {
+        e => fail Error.Ledger(e)
+    }
+    cluster.nodes[1].wal_frames[1] = std.bytes.Bytes.into_vec(move bad_seq_buf)
+    cluster.nodes[1].wal_crc = bad_seq_crc
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+
+    let bad_prev_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad_prev_crc: u32 = blood_ledger.encode_expire_pending_frame(99, 2, frame0_dec.crc ^ 1u32, mut bad_prev_buf) catch {
+        e => fail Error.Ledger(e)
+    }
+    cluster.nodes[1].wal_frames[1] = std.bytes.Bytes.into_vec(move bad_prev_buf)
+    cluster.nodes[1].wal_crc = bad_prev_crc
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[1].wal_frames[1] = saved_f1
+    cluster.nodes[1].wal_crc = saved_crc
+    cluster.verify_invariants()?
+
+    // Probe 5E: Uniform wal_seq or wal_crc drift across ALL 3 replicas caught by per-node WAL chain check!
+    for i in 0..3 { cluster.nodes[i].wal_seq = 99 }
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    for i in 0..3 { cluster.nodes[i].wal_seq = saved_seq; cluster.nodes[i].wal_crc = saved_crc ^ 1u32 }
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    for i in 0..3 { cluster.nodes[i].wal_crc = saved_crc }
+    cluster.verify_invariants()?
+
+    // Probe 5F: Valid divergent WAL prefix on a lagging replica (applied_op 1 vs 2) caught by shared-prefix check!
+    let alt_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let alt_crc: u32 = blood_ledger.encode_expire_pending_frame(5, 1, 0u32, mut alt_buf) catch {
+        e => fail Error.Ledger(e)
+    }
+    let alt_frames: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move alt_buf)]
+    let saved_n1_frames: Vec<Vec<u8>> = cluster.nodes[1].wal_frames.clone()
+    let saved_n1_tids: Vec<blood_ledger.U128> = cluster.nodes[1].applied_transfer_ids.clone()
+    cluster.nodes[1].applied_op = 1
+    cluster.nodes[1].wal_frames = alt_frames
+    cluster.nodes[1].wal_seq = 1
+    cluster.nodes[1].wal_crc = alt_crc
+    cluster.nodes[1].ledger = blood_ledger.Ledger.new()
+    cluster.nodes[1].applied_transfer_ids = []
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    let _ = recover_node(mut cluster.nodes[1], cluster.payloads)?
+    assert cluster.nodes[1].wal_frames == saved_n1_frames && cluster.nodes[1].applied_transfer_ids == saved_n1_tids
+    cluster.verify_invariants()?
+
+    // Probe 6A: Substituting transfer ID 11 for ID 10 on nodes[1] (identical accounts, balances, timestamps,
+    // transfer_count, and WAL!) caught immediately by verify_cluster_ledger_invariants!
+    let forged_ledger: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    forged_ledger.create_account(blood_ledger.Account { timestamp: 1, ..a1 }) catch { e => fail Error.Ledger(e) }
+    forged_ledger.create_account(blood_ledger.Account { timestamp: 2, ..a2 }) catch { e => fail Error.Ledger(e) }
+    let tx11: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(11), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(100), 840u32, 1u16, 3,
+    )
+    forged_ledger.post_transfer(tx11) catch { e => fail Error.Ledger(e) }
+    assert forged_ledger.snapshot_accounts() == cluster.nodes[0].ledger.snapshot_accounts()
+    assert forged_ledger.transfer_count() == cluster.nodes[0].ledger.transfer_count()
+    assert forged_ledger.last_timestamp() == cluster.nodes[0].ledger.last_timestamp()
+
+    cluster.nodes[1].ledger = forged_ledger
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    // Even if applied_transfer_ids on nodes[1] is also forged to [11], still caught!
+    cluster.nodes[1].applied_transfer_ids = [blood_ledger.U128.from_u64(11)]
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+
+    // Also verify applied_transfer_ids length mismatch on a single node is caught!
+    let _ = recover_node(mut cluster.nodes[1], cluster.payloads)?
+    cluster.verify_invariants()?
+    cluster.nodes[1].applied_transfer_ids.clear()
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    let _ = recover_node(mut cluster.nodes[1], cluster.payloads)?
+    cluster.verify_invariants()?
+
+    // Probe 6B: Pending status divergence on identical transfer ID caught!
+    let hold: blood_ledger.Transfer = blood_ledger.Transfer {
+        id: blood_ledger.U128.from_u64(20),
+        debit_account_id: blood_ledger.U128.from_u64(1),
+        credit_account_id: blood_ledger.U128.from_u64(2),
+        amount: blood_ledger.U128.from_u64(50),
+        pending_id: blood_ledger.U128_ZERO,
+        ledger: 840u32,
+        code: 1u16,
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+        timeout: 5,
+        timestamp: 0,
+    }
+    let m3: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 3, op: ClusterOp.CreateTransfers([hold]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m3)?
+    // Voiding hold 20 on node 1 while keeping accounts/transfer_count/wal identical isn't possible without
+    // changing accounts, so instead create a second ledger on node 1 with hold 20 having different timeout=6!
+    let forged_p: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    forged_p.create_account(blood_ledger.Account { timestamp: 1, ..a1 }) catch { e => fail Error.Ledger(e) }
+    forged_p.create_account(blood_ledger.Account { timestamp: 2, ..a2 }) catch { e => fail Error.Ledger(e) }
+    forged_p.post_transfer(blood_ledger.Transfer { timestamp: 3, ..tx10 }) catch { e => fail Error.Ledger(e) }
+    forged_p.post_transfer(blood_ledger.Transfer { timeout: 6, timestamp: 4, ..hold }) catch { e => fail Error.Ledger(e) }
+    cluster.nodes[1].ledger = forged_p
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
 }

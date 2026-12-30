@@ -9,11 +9,11 @@
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon) |
 | :--- | :--- |
 | **Capability Isolation** | Server: `[.Fs, .Net, .Stdio, .Env]` · `blood_ledger@v0.1.0`: **`caps: []`** · `blood_vsr@v0.1.0`: **`caps: []`** · Cluster + VOPR engines: `needs {}` |
-| **Checks & Sanitizers** | `blood check --all-errors` · **`0`** lint (`lexicon: true`) · **15/15** VM & `-O3` · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (50,297 wire + `ClusterOp` codec cases / 111 edges) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **88.45%** (314/355 killed, **0 unviable**, 2 timeouts across all 6 source files) |
-| **Multi-Node & WAL VOPR** | **100/100** native `-O3` 3-node & 5-node VSR+Ledger fault seeds (drops, dups, reorders, asymmetric partitions, primary & backup crashes + recoveries, post-heal probe liveness) + **100/100** single-node real-`WalStore` crash/torn-tail/bit-flip seeds + golden `seed=1` / `seed=2` / `seed=42` pins |
-| **Native `-O3` Speed** | `wire_frame_roundtrip_10`: **4.59 µs** · `cluster_commit_50_transfers` (3-node VSR+Ledger+WAL): **373.9 µs** · `vopr_500_ops`: **457.7 µs** |
+| **Checks & Sanitizers** | `blood check --all-errors` · **`0`** lint (`lexicon: true`) · **20/20** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (50,822 wire + `ClusterOp` codec cases / 111 edges) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **87.60%** (339/387 killed, **0 unviable**, 2 timeouts across all 6 source files) |
+| **Multi-Node & WAL VOPR** | **100/100** native `-O3` 3-node & 5-node VSR+Ledger fault seeds (drops, dups, reorders, asymmetric partitions, primary & backup crashes + recoveries, conflicting duplicate submits, post-heal probe liveness) + **100/100** single-node real-`WalStore` crash/torn-tail/bit-flip seeds + golden `seed=1` / `seed=2` / `seed=42` pins |
+| **Native `-O3` Speed** | `wire_frame_roundtrip_10`: **4.62 µs** · `vopr_500_ops`: **467.0 µs** · `cluster_commit_50_transfers` (3-node VSR+Ledger+full WAL/transfer verification): **3.70 ms** |
 
 ## Architecture
 
@@ -57,7 +57,7 @@ Example `cluster-vopr` output (native `-O3`, Apple Silicon):
 ```text
   seed=1 [PASS] nodes=3 views=5 ops=39 txs=18/19 msgs=464/159 crashes=0p/3b rec=3 vol=WideSum { hi2: 0, hi: 0, lo: 22458 }
   ...
-tigerblood cluster-vopr [PASS] seeds=10 nodes=3 ticks=120 elapsed=4ms
+tigerblood cluster-vopr [PASS] seeds=10 nodes=3 ticks=120 elapsed=22ms
   committed ops : 361 (transfers applied: 140, rejected: 159)
   faults healed : 54 views, 26 partitions, 20 crashes, 20 recoveries (0 safety/ledger divergences)
 ```
@@ -81,9 +81,9 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `tigerblood.bench_wire_frame_roundtrip_10` | **4,588 ns/iter** | 4,611 ns | 2.0 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (excludes disk `fsync`) |
-| `tigerblood.bench_cluster_commit_50_transfers` | **373.9 µs/iter** | 383.0 µs | 2.6 MiB | Full 3-node VSR consensus (`Prepare` -> `PrepareOk` -> `Commit`) + FNV-1a payload verification + `blood_ledger` apply + chained WAL frames + continuous cluster invariant checks (~133.7k replicated transfers/sec) |
-| `tigerblood.bench_vopr_500_ops` | **457.7 µs/iter** | 476.3 µs | 3.1 MiB | Full 500-op deterministic single-node VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot assertions |
+| `tigerblood.bench_wire_frame_roundtrip_10` | **4,621 ns/iter** | 4,661 ns | 2.0 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (excludes disk `fsync`) |
+| `tigerblood.bench_vopr_500_ops` | **467.0 µs/iter** | 487.2 µs | 3.3 MiB | Full 500-op deterministic single-node VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot assertions |
+| `tigerblood.bench_cluster_commit_50_transfers` | **3.70 ms/iter** | 3.72 ms | 2.6 MiB | Full 3-node VSR consensus (`Prepare` -> `PrepareOk` -> `Commit`) + FNV-1a payload verification + `blood_ledger` apply + chained WAL frames + continuous per-wave WAL chain CRC-32 & transfer-record equivalence checks |
 
 ## Contributing & Security
 
