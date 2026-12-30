@@ -1,5 +1,10 @@
 namespace tigerblood
 
+/// Maximum sequential requests served on a single client connection before closing it.
+/// Prevents one local client from monopolizing the single-threaded accept loop indefinitely.
+/// (`std.sys.Net` in Blood 0.0.26 does not yet expose socket `SO_RCVTIMEO` read deadlines.)
+pub const MAX_REQUESTS_PER_CONNECTION: u64 = 1_024
+
 /// Dispatches one decoded `WireFrame` request against a durable `WalStore` and returns the reply frame.
 /// Enforces server-assigned monotonic timestamps on `CreateAccounts` / `PostTransfers` (clients MUST
 /// send `timestamp == 0`), bounds pending transfer timeouts, validates payload lengths strictly,
@@ -122,6 +127,11 @@ priv fn opaque_wire_error(e: Error) -> str {
         .WireChecksumMismatch => "ERR_CHECKSUM_MISMATCH"
         .UnsupportedOp(_) => "ERR_UNSUPPORTED_OP"
         .Ledger(_) => "ERR_LEDGER_REJECTED"
+        .Vsr(_) => "ERR_CLUSTER_CONSENSUS"
+        .PayloadMissing(_) => "ERR_PAYLOAD_MISSING"
+        .PayloadHashMismatch(_) => "ERR_PAYLOAD_MISMATCH"
+        .ClusterDivergence(_) => "ERR_CLUSTER_DIVERGENCE"
+        .LivenessViolation(_) => "ERR_LIVENESS_VIOLATION"
         .RemoteError(_) => "ERR_REMOTE"
         .VoprViolation(_) => "ERR_INTERNAL"
         .InvalidArgs(_) => "ERR_INVALID_ARGS"
@@ -168,15 +178,27 @@ pub fn send_wire_frame(fd: std.os.Fd, frame: WireFrame) needs { std.sys.Net } fa
     std.sys.Net.send(fd, out) catch { e => fail Error.Io("$e") }
 }
 
-/// Serves all sequential requests on an accepted client socket until EOF.
+/// Serves sequential requests on an accepted client socket up to `MAX_REQUESTS_PER_CONNECTION` or EOF.
 pub fn serve_connection(
     mut store: WalStore,
     client_fd: std.os.Fd,
+) -> u64 needs { std.sys.Net, std.sys.Fs } fails { Error } {
+    serve_connection_bounded(mut store, client_fd, MAX_REQUESTS_PER_CONNECTION)?
+}
+
+/// Serves sequential requests on an accepted client socket until EOF or `max_requests` (`0` = unbounded).
+pub fn serve_connection_bounded(
+    mut store: WalStore,
+    client_fd: std.os.Fd,
+    max_requests: u64,
 ) -> u64 needs { std.sys.Net, std.sys.Fs } fails { Error } {
     let handled: u64 = 0
     loop {
         if store.is_poisoned() {
             fail Error.StorePoisoned
+        }
+        if max_requests > 0 && handled >= max_requests {
+            break
         }
         let maybe_req: Option<WireFrame> = recv_wire_frame(client_fd)?
         match maybe_req {

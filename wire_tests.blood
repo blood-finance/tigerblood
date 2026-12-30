@@ -162,5 +162,6 @@ test "seeded fuzz: all wire decoders never trap on arbitrary bytes" (seed: u64, 
     let _ = try decode_transfers_payload(buf)
     let _ = try decode_account_reply(buf)
     let _ = try decode_batch_errors(buf)
+    let _ = try decode_cluster_op(buf)
     assert seed < std.u64.MAX
 }

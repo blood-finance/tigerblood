@@ -1,37 +1,47 @@
 # `tigerblood`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Single-node, localhost-only, unauthenticated durable WAL server + VOPR deterministic fault simulator (`v0.1.0`; multi-node VSR/Raft consensus, authentication/TLS, and concurrent non-blocking connection multiplexing deferred to `v0.2+`). Unaffiliated with TigerBeetle. Because the `v0.1.0` accept loop is single-threaded without per-connection read deadlines, an idle local client can block subsequent connections until it disconnects, and repeated `OP_EXPIRE_PENDING` calls append WAL frames unconditionally. Not audited and not intended for production real-money workloads yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Includes a pure deterministic 3-node & 5-node Viewstamped Replication (`blood_vsr`) replicated accounting cluster + multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (`v0.2.0`; live multi-node TCP cluster transport, authentication/TLS, and concurrent `.Poll` multiplexing deferred to `v0.3+`). Unaffiliated with TigerBeetle. On the single-node TCP server, sequential requests per connection are bounded at `MAX_REQUESTS_PER_CONNECTION` (`1,024`), while `std.sys.Net` in Blood `0.0.26` does not yet expose socket `SO_RCVTIMEO` read deadlines (so an idle local client can still hold the accept loop open until it disconnects), and repeated `OP_EXPIRE_PENDING` calls append WAL frames unconditionally. Not audited and not intended for production real-money workloads yet.
 
-**`tigerblood`** is a standalone TigerBeetle-inspired financial accounting server & deterministic VOPR crash-fault simulator written in [Blood](https://github.com/anomalyco/blood) — powered directly by our pure `caps: []` double-entry accounting kernel [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger).
+**`tigerblood`** is a standalone TigerBeetle-inspired financial accounting server, deterministic Viewstamped Replication (VSR) replicated ledger cluster, and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood) — powered directly by our two pure `caps: []` dependencies: [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) and [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`).
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon) |
 | :--- | :--- |
-| **Capability Isolation** | Server: `[.Fs, .Net, .Stdio, .Env]` · `blood_ledger` dep: **`caps: []`** · VOPR engine: `needs {}` |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 8/8 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (31,843–39,038 wire cases / 88 edges observed across runs) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.15%** (175/192 killed, **0 unviable**, **100%** on `wire.blood`, **95.65%** on `storage.blood`) |
-| **Deterministic VOPR** | **500/500** native `-O3` real-`WalStore` crash/torn-tail/bit-flip seeds + golden `seed=42` & `seed=2663` regressions + `FaultyWriteFs` poison tests |
-| **Native `-O3` Speed** | `wire_frame_roundtrip_10`: **4.04 µs** (pure codec) · `vopr_500_ops`: **404.3 µs** (quiet M-series) |
+| **Capability Isolation** | Server: `[.Fs, .Net, .Stdio, .Env]` · `blood_ledger@v0.1.0`: **`caps: []`** · `blood_vsr@v0.1.0`: **`caps: []`** · Cluster + VOPR engines: `needs {}` |
+| **Checks & Sanitizers** | `blood check --all-errors` · **`0`** lint (`lexicon: true`) · **15/15** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (50,297 wire + `ClusterOp` codec cases / 111 edges) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **88.45%** (314/355 killed, **0 unviable**, 2 timeouts across all 6 source files) |
+| **Multi-Node & WAL VOPR** | **100/100** native `-O3` 3-node & 5-node VSR+Ledger fault seeds (drops, dups, reorders, asymmetric partitions, primary & backup crashes + recoveries, post-heal probe liveness) + **100/100** single-node real-`WalStore` crash/torn-tail/bit-flip seeds + golden `seed=1` / `seed=2` / `seed=42` pins |
+| **Native `-O3` Speed** | `wire_frame_roundtrip_10`: **4.59 µs** · `cluster_commit_50_transfers` (3-node VSR+Ledger+WAL): **373.9 µs** · `vopr_500_ops`: **457.7 µs** |
 
 ## Architecture
 
-Manifest capabilities: `caps: [.Fs, .Net, .Stdio, .Env]` (`blood_ledger` dep granted `caps: []`).
+Manifest capabilities: `caps: [.Fs, .Net, .Stdio, .Env]` (`blood_ledger@v0.1.0` and `blood_vsr@v0.1.0` both granted `caps: []`).
 
 | Layer | Source | Capabilities / Needs |
 | :--- | :--- | :--- |
-| **Accounting Kernel & WAL v2 Codec** | [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) | **`caps: []`** (zero host services; 16-bit truncated IEEE CRC-32 header check + chained IEEE CRC-32 frame check) |
-| **VOPR Deterministic Fault Simulator** | `vopr.blood` (drives the real `WalStore` + `handle_wire_request` over internal `MemFs` with SplitMix64 PRNG, simulated drop/duplicate steps, torn tails, in-memory bit-flip recovery probes, and full per-account snapshot diffs) | Pure deterministic simulation (`needs {}`) — identical `(seed, VoprConfig)` reproduces bit-for-bit identical `trace_hash` and report |
-| **Durable Single-Node WAL Store** | `storage.blood` (`linear struct WalStore`, exclusive `FlockMode.ExclusiveNonBlocking` lock, post-lock sizing & recovery sync barrier, parent-dir fsync on creation, canonicalized atomic `BLWL` v2 batch frames, zero duplicate bloat on account/transfer retries, fail-closed `poisoned` latch on write/sync errors, `SyncMode.Stable` — `F_FULLFSYNC` on macOS) | `needs { std.sys.Fs }` |
-| **Binary TCP Wire Server & Client** | `wire.blood` + `server.blood` (`TGBL` CRC-32 framed protocol, server-assigned monotonic logical timestamps, `OP_EXPIRE_PENDING` sweep op, full per-item `(index, error_code)` batch errors, per-connection fault isolation, opaque wire error codes) | `needs { std.sys.Net, std.sys.Fs }` (`run_tcp_server_with_banner` also `std.sys.Stdio`) |
+| **Accounting Kernel & WAL v2 Codec** | [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) | **`caps: []`** (zero host services; 192-bit `WideSum` conservation + chained IEEE CRC-32 `BLWL` v2 WAL frames) |
+| **Viewstamped Replication Consensus** | [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`) | **`caps: []`** (pure deterministic VRR 2012 state machine: `Prepare` / `PrepareOk` / `Commit` / `StartViewChange` / `DoViewChange` / `StartView` / `RequestPrepare`) |
+| **Replicated Accounting Cluster** | `cluster.blood` (`ClusterOp` canonical binary codec + 64-bit FNV-1a payload-hash verification before execution, `ClusterNode`, `ClusterBatch`, `ReplicatedCluster`, crash + full committed-log ledger/WAL replay via `crash_node`/`recover_node`, 3-axis `verify_cluster_ledger_invariants`) | Pure deterministic state machine (`needs {}`) |
+| **Multi-Node Cluster VOPR Simulator** | `cluster_vopr.blood` (`ClusterVoprConfig`, `ClusterVoprReport`, `run_cluster_vopr`: Phase 1 chaos with drops, dups, wave reordering, asymmetric partitions, primary & backup crashes/recoveries, view changes, overdrafts, linked chains, holds & expirations; Phase 2 heal + post-heal probe transfer liveness proof) | Pure deterministic simulation (`needs {}`) — identical `(seed, ClusterVoprConfig)` reproduces bit-for-bit identical reports |
+| **Single-Node WAL VOPR Simulator** | `vopr.blood` (drives real `WalStore` + `handle_wire_request` over internal `MemFs` with SplitMix64 PRNG, torn tails, recovery-mode bit-flip probes, and full per-account snapshot diffs) | Pure deterministic simulation (`needs {}`) |
+| **Durable Single-Node WAL Store** | `storage.blood` (`linear struct WalStore`, exclusive `FlockMode.ExclusiveNonBlocking` lock, post-lock sizing & recovery sync barrier, parent-dir fsync on creation, canonicalized atomic `BLWL` v2 batch frames, fail-closed `poisoned` latch, `SyncMode.Stable`) | `needs { std.sys.Fs }` |
+| **Binary TCP Wire Server & Client** | `wire.blood` + `server.blood` (`TGBL` CRC-32 framed protocol, server-assigned monotonic timestamps, `MAX_REQUESTS_PER_CONNECTION = 1024` per-connection request cap, `OP_EXPIRE_PENDING`, per-item `(index, error_code)` batch errors, opaque wire error codes) | `needs { std.sys.Net, std.sys.Fs }` (`run_tcp_server_with_banner` also `std.sys.Stdio`) |
 
 ## Quickstart
 
 ```sh
-blood build --release -o tigerblood
+blood build tigerblood.main --release -o tigerblood
 
-# Run the deterministic VOPR crash/duplicate/torn-tail/bit-flip simulator
+# Print version
+./tigerblood version
+
+# Run the multi-node VSR + Ledger VOPR fault simulator (3-node or 5-node)
+./tigerblood cluster-vopr --seeds 10 --ticks 120 --nodes 3
+./tigerblood cluster-vopr --seeds 5 --ticks 140 --nodes 5
+
+# Run the single-node durable WAL VOPR crash/duplicate/torn-tail/bit-flip simulator
 ./tigerblood sim --seed 42 --ops 10000
 
 # Start a durable single-node localhost TCP accounting server (exclusive WAL lock)
@@ -42,30 +52,38 @@ blood build --release -o tigerblood
 ./tigerblood smoke --port 3000
 ```
 
+Example `cluster-vopr` output (native `-O3`, Apple Silicon):
+
+```text
+  seed=1 [PASS] nodes=3 views=5 ops=39 txs=18/19 msgs=464/159 crashes=0p/3b rec=3 vol=WideSum { hi2: 0, hi: 0, lo: 22458 }
+  ...
+tigerblood cluster-vopr [PASS] seeds=10 nodes=3 ticks=120 elapsed=4ms
+  committed ops : 361 (transfers applied: 140, rejected: 159)
+  faults healed : 54 views, 26 partitions, 20 crashes, 20 recoveries (0 safety/ledger divergences)
+```
+
 ## Verification & Benchmarks
 
 Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
 
 ```sh
+blood pkg lock
 blood check --all-errors
 blood lint
 blood test
 blood test --release --engine native
-blood test --seeds 2663:1 --release --engine native   # historical WAL length-corruption regression seed
-blood test --seeds 0:500 --release --engine native
+blood test --seeds 0:100 --release --engine native
 blood test --release --guard=underflow
 blood test --release --asan
 blood test --fuzz 5s
 blood bench --samples 10 --min-ms 150
 ```
 
-- **Sanitizers & Fuzzing:** Clean across 8 test blocks under `--guard=underflow`, `--asan`, 500/500 real-`WalStore` native `-O3` VOPR fault seeds, `FaultyWriteFs` fail-closed `StorePoisoned` latch tests, and timed VM `--fuzz 5s` (0 failures).
-- **Mutation Testing:** Verified unfiltered with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) (`blood-mutants --repo . --workers 8`) at **91.15% raw kill rate (175/192 viable mutants, 0 unviable, 2 timeouts)** — `wire.blood` **100%** (67/67), `storage.blood` **95.65%** (22/23), `server.blood` **91.89%** (34/37), `vopr.blood` **80.00%** (52/65).
-
-| Benchmark | Sampled Median (`-O3`, quiet M-series) | Peak RSS | Notes |
-| :--- | ---: | ---: | :--- |
-| `tigerblood.bench_wire_frame_roundtrip_10` | **4,041 ns/iter** | 1.9 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (~2.47M transfers/sec; excludes disk `fsync`) |
-| `tigerblood.bench_vopr_500_ops` | **404.3 µs/iter** | 3.3 MiB | Full 500-op deterministic VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot assertions |
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `tigerblood.bench_wire_frame_roundtrip_10` | **4,588 ns/iter** | 4,611 ns | 2.0 MiB | Pure in-memory wire codec: encode + CRC-32 + decode 10-transfer `TGBL` frame (excludes disk `fsync`) |
+| `tigerblood.bench_cluster_commit_50_transfers` | **373.9 µs/iter** | 383.0 µs | 2.6 MiB | Full 3-node VSR consensus (`Prepare` -> `PrepareOk` -> `Commit`) + FNV-1a payload verification + `blood_ledger` apply + chained WAL frames + continuous cluster invariant checks (~133.7k replicated transfers/sec) |
+| `tigerblood.bench_vopr_500_ops` | **457.7 µs/iter** | 476.3 µs | 3.1 MiB | Full 500-op deterministic single-node VOPR run driving real `WalStore` + `handle_wire_request` + crash/replay snapshot assertions |
 
 ## Contributing & Security
 

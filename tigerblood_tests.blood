@@ -338,3 +338,455 @@ test "VOPR seeded crash/network/bitflip fault sweep proves zero violations" (see
     assert rep.final_debits_posted == rep.final_credits_posted
     assert rep.conservation_checks >= 1
 }
+
+// =============================================================================
+// 3. Server Connection Bounding & VSR Replicated Accounting Cluster Tests (v0.2.0)
+// =============================================================================
+
+test "serve_connection_bounded enforces exact max_requests cap and 0=unbounded" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let store: WalStore = WalStore.open("/bounded.wal", std.os.SyncMode.Ordered)?
+        defer store.close_quiet()
+
+        // Cap at 2 requests when client pipelines 3 pings -> serves exactly 2!
+        let (s1, c1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        defer std.sys.Net.close_quiet(move c1)
+        send_wire_frame(c1, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        send_wire_frame(c1, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        send_wire_frame(c1, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        std.sys.Net.shutdown_write(c1)?
+        assert serve_connection_bounded(mut store, s1, 2)? == 2
+        assert (recv_wire_frame(c1)? ?? fail Error.WireTruncated).payload == b"PONG"
+        assert (recv_wire_frame(c1)? ?? fail Error.WireTruncated).payload == b"PONG"
+
+        // max_requests == 0 serves all 3 pings until EOF.
+        let (s2, c2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s2)
+        defer std.sys.Net.close_quiet(move c2)
+        send_wire_frame(c2, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        send_wire_frame(c2, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        send_wire_frame(c2, WireFrame { op: OP_PING, status: STATUS_OK, payload: [] })?
+        std.sys.Net.shutdown_write(c2)?
+        assert serve_connection_bounded(mut store, s2, 0)? == 3
+    }
+}
+
+test "ClusterOp codec, FNV-1a payload hash, and strict decode guards" {
+    assert cluster_payload_hash([]) == 0xCBF2_9CE4_8422_2325u64
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let tx1: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(5_000),
+        840u32,
+        1u16,
+        0,
+    )
+
+    let enc_a: Vec<u8> = encode_cluster_op(ClusterOp.CreateAccounts([a1]))?
+    assert decode_cluster_op(enc_a)? == ClusterOp.CreateAccounts([a1])
+
+    let enc_t: Vec<u8> = encode_cluster_op(ClusterOp.CreateTransfers([tx1]))?
+    assert decode_cluster_op(enc_t)? == ClusterOp.CreateTransfers([tx1])
+
+    let enc_e: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(0x0102_0304_0506_0708u64))?
+    assert enc_e.len() == 9
+    assert decode_cluster_op(enc_e)? == ClusterOp.ExpirePending(0x0102_0304_0506_0708u64)
+
+    // Single-bit flip changes payload hash
+    let flipped: Vec<u8> = enc_e.clone()
+    flipped[4] = flipped[4] ^ 0x01u8
+    assert cluster_payload_hash(flipped) != cluster_payload_hash(enc_e)
+
+    // Negative decode checks
+    assert (try decode_cluster_op([])) == .Err(Error.WireTruncated)
+    assert (try decode_cluster_op(b"\x63\x00\x00\x00\x00")) == .Err(Error.WireCorrupt)
+    assert (try decode_cluster_op(b"\x03\x01\x02\x03")) == .Err(Error.WireCorrupt)
+    assert (try decode_cluster_op(b"\x03\x01\x02\x03\x04\x05\x06\x07\x08\x09")) == .Err(Error.WireCorrupt)
+}
+
+test "3-node and 5-node VSR replicated ledger commits, atomic linked chains, overdrafts, and expire_pending" {
+    assert (try ReplicatedCluster.new(2)) is .Err(Error.Vsr(blood_vsr.Error.InvalidClusterSize))
+    assert (try ReplicatedCluster.new(4)) is .Err(Error.Vsr(blood_vsr.Error.InvalidClusterSize))
+
+    // 3-node cluster full lifecycle
+    let c3: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 0,
+    )
+    let a3: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(3), 840u32, 200u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 0,
+    )
+    let m1: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2, a3]),
+    })?
+    let st1: ClusterApplyStats = cluster_deliver_and_apply(mut c3, move m1)?
+    assert st1.ops_applied == 3 && st1.accounts_applied == 9
+    // Verify exact server-assigned timestamps (1, 2, 3) and WAL seq == 1!
+    assert (c3.nodes[0].ledger.get_account(blood_ledger.U128.from_u64(1)) ?? fail Error.WireCorrupt).timestamp == 1
+    assert (c3.nodes[0].ledger.get_account(blood_ledger.U128.from_u64(2)) ?? fail Error.WireCorrupt).timestamp == 2
+    assert (c3.nodes[0].ledger.get_account(blood_ledger.U128.from_u64(3)) ?? fail Error.WireCorrupt).timestamp == 3
+    assert c3.nodes[0].wal_seq == 1
+
+    // Fund account 2 with 10_000, then submit an overdraft (25_000 from 2 -> 3) that MUST reject on all 3 replicas!
+    let fund: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(10), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(10_000), 840u32, 1u16, 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([fund]),
+    })?
+    let st2: ClusterApplyStats = cluster_deliver_and_apply(mut c3, move m2)?
+    assert st2.transfers_applied == 3 && st2.transfers_rejected == 0
+    assert c3.nodes[0].ledger.last_timestamp() == 4 && c3.nodes[0].wal_seq == 2
+
+    let overdraft: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(11), blood_ledger.U128.from_u64(2), blood_ledger.U128.from_u64(3),
+        blood_ledger.U128.from_u64(25_000), 840u32, 1u16, 0,
+    )
+    let m3: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 3, op: ClusterOp.CreateTransfers([overdraft]),
+    })?
+    let st3: ClusterApplyStats = cluster_deliver_and_apply(mut c3, move m3)?
+    assert st3.transfers_applied == 0 && st3.transfers_rejected == 3
+
+    // Linked 2-leg atomic chain: leg1 (1 -> 2, 5000) succeeds, leg2 (2 -> 3, 2000) succeeds atomically!
+    let leg1: blood_ledger.Transfer = blood_ledger.Transfer {
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_LINKED),
+        ..blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(12), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+            blood_ledger.U128.from_u64(5_000), 840u32, 1u16, 0,
+        )
+    }
+    let leg2: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(13), blood_ledger.U128.from_u64(2), blood_ledger.U128.from_u64(3),
+        blood_ledger.U128.from_u64(2_000), 840u32, 1u16, 0,
+    )
+    let m4: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 4, op: ClusterOp.CreateTransfers([leg1, leg2]),
+    })?
+    let st4: ClusterApplyStats = cluster_deliver_and_apply(mut c3, move m4)?
+    assert st4.transfers_applied == 6 && st4.transfers_rejected == 0
+
+    // Pending hold + explicit ExpirePending releases hold identically across all 3 replicas!
+    let hold: blood_ledger.Transfer = blood_ledger.Transfer {
+        id: blood_ledger.U128.from_u64(14),
+        debit_account_id: blood_ledger.U128.from_u64(2),
+        credit_account_id: blood_ledger.U128.from_u64(3),
+        amount: blood_ledger.U128.from_u64(1_000),
+        pending_id: blood_ledger.U128_ZERO,
+        ledger: 840u32,
+        code: 1u16,
+        flags: blood_ledger.TransferFlags.from_bits(blood_ledger.TRANSFER_FLAG_PENDING),
+        timeout: 5,
+        timestamp: 0,
+    }
+    let m5: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 5, op: ClusterOp.CreateTransfers([hold]),
+    })?
+    let _ = cluster_deliver_and_apply(mut c3, move m5)?
+    let m6: Vec<blood_vsr.Envelope> = c3.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 6, op: ClusterOp.ExpirePending(100),
+    })?
+    let st6: ClusterApplyStats = cluster_deliver_and_apply(mut c3, move m6)?
+    assert st6.holds_expired == 3
+    assert c3.nodes[0].wal_seq == 5 && c3.nodes[0].wal_frames.len() == 5
+
+    // Concatenate replica 0's WAL frames and verify blood_ledger.scan_wal accepts the exact v2 chain!
+    let wal_all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for f in c3.nodes[0].wal_frames {
+        wal_all.push_bytes(f)
+    }
+    let wal_scan: blood_ledger.ReplayScan = blood_ledger.scan_wal(wal_all, false) catch {
+        e => fail Error.Ledger(e)
+    }
+    assert wal_scan.last_seq == 5 && wal_scan.last_crc == c3.nodes[0].wal_crc
+
+    // Verify all 3 replicas have identical balances & exact volume (10_000 + 5_000 + 2_000 = 17_000)
+    c3.verify_invariants()?
+    assert c3.total_posted_volume()?.lo == 17_000
+    for i in 0..3 {
+        assert c3.nodes[i].applied_op == 6
+        assert c3.nodes[i].transfers_applied == 4 && c3.nodes[i].transfers_rejected == 1
+        let r2: blood_ledger.Account = c3.nodes[i].ledger.get_account(blood_ledger.U128.from_u64(2)) ?? fail Error.WireCorrupt
+        assert r2.credits_posted == blood_ledger.U128.from_u64(15_000)
+        assert r2.debits_posted == blood_ledger.U128.from_u64(2_000)
+        assert r2.debits_pending == blood_ledger.U128_ZERO
+    }
+
+    // 5-node cluster tolerates f=2 crashed backups, keeps committing on quorum of 3, and catches up on recovery!
+    let c5: ReplicatedCluster = ReplicatedCluster.new(5)?
+    let b5: Vec<blood_vsr.Envelope> = c5.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut c5, move b5)?
+    crash_node(mut c5.nodes[3])
+    crash_node(mut c5.nodes[4])
+    let t5: Vec<blood_vsr.Envelope> = c5.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([fund]),
+    })?
+    let _ = cluster_deliver_and_apply(mut c5, move t5)?
+    assert c5.nodes[0].applied_op == 2 && c5.nodes[3].applied_op == 0
+
+    let _ = recover_node(mut c5.nodes[3], c5.payloads)?
+    let _ = recover_node(mut c5.nodes[4], c5.payloads)?
+    let hb: Vec<blood_vsr.Envelope> = c5.nodes[0].replica.heartbeat_commit()
+    let _ = cluster_deliver_and_apply(mut c5, move hb)?
+    c5.verify_invariants()?
+    for i in 0..5 {
+        assert c5.nodes[i].applied_op == 2
+        assert c5.nodes[i].ledger.snapshot_accounts() == c5.nodes[0].ledger.snapshot_accounts()
+    }
+}
+
+test "Primary crash + view change + new primary commit + old primary recovery with zero lost transfers" {
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let a2: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(2), 840u32, 200u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let m1: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1, a2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m1)?
+
+    let tx1: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(101), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(4_000), 840u32, 1u16, 0,
+    )
+    let m2: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 2, op: ClusterOp.CreateTransfers([tx1]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m2)?
+    assert cluster.nodes[0].applied_op == 2
+
+    // Crash primary (replica 0); verify apply_committed is a no-op while crashed.
+    crash_node(mut cluster.nodes[0])
+    assert cluster.nodes[0].crashed && cluster.nodes[0].applied_op == 0
+    assert apply_committed(mut cluster.nodes[0], cluster.payloads)?.ops_applied == 0
+    cluster.verify_invariants()?
+
+    // Elect replica 1 as primary in view 1 across online nodes 1 and 2.
+    let vc_msgs: Vec<blood_vsr.Envelope> = []
+    for i in 1..3 {
+        let out: Vec<blood_vsr.Envelope> = cluster.nodes[i].replica.start_view_change(1) catch {
+            e => fail Error.Vsr(e)
+        }
+        for e in move out { vc_msgs.push(move e) }
+    }
+    let _ = cluster_deliver_and_apply(mut cluster, move vc_msgs)?
+    assert cluster.find_normal_primary() == .Some(1)
+
+    // Commit transfer #2 under new primary (replica 1) while old primary (replica 0) is still down!
+    let tx2: blood_ledger.Transfer = blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(102), blood_ledger.U128.from_u64(1), blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(6_000), 840u32, 1u16, 0,
+    )
+    let m3: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 3, op: ClusterOp.CreateTransfers([tx2]),
+    })?
+    let _ = cluster_deliver_and_apply(mut cluster, move m3)?
+    assert cluster.nodes[1].applied_op == 3 && cluster.nodes[2].applied_op == 3
+
+    // Recover old primary (replica 0): replays ops 1..2 from its durable log, then catches up to op 3 via view 2!
+    let rec_stats: ClusterApplyStats = recover_node(mut cluster.nodes[0], cluster.payloads)?
+    assert rec_stats.ops_applied == 2 && cluster.nodes[0].applied_op == 2
+    cluster.verify_invariants()?
+
+    let vc2: Vec<blood_vsr.Envelope> = []
+    for i in 0..3 {
+        let out: Vec<blood_vsr.Envelope> = cluster.nodes[i].replica.start_view_change(2) catch {
+            e => fail Error.Vsr(e)
+        }
+        for e in move out { vc2.push(move e) }
+    }
+    let _ = cluster_deliver_and_apply(mut cluster, move vc2)?
+    cluster.verify_invariants()?
+
+    // ALL 3 replicas now have ops 1..3 and exact credits_posted == 10_000 on account 2!
+    for i in 0..3 {
+        assert cluster.nodes[i].applied_op == 3
+        let acct2: blood_ledger.Account = cluster.nodes[i].ledger.get_account(blood_ledger.U128.from_u64(2)) ?? fail Error.WireCorrupt
+        assert acct2.credits_posted == blood_ledger.U128.from_u64(10_000)
+        assert cluster.nodes[i].ledger.snapshot_accounts() == cluster.nodes[0].ledger.snapshot_accounts()
+    }
+}
+
+test "Payload hash mismatch tamper detection, missing payload, and invariant divergence guards" {
+    assert (try verify_cluster_ledger_invariants([])) is .Err(Error.ClusterDivergence(_))
+
+    let cluster: ReplicatedCluster = ReplicatedCluster.new(3)?
+    let a1: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+    )
+    let msgs: Vec<blood_vsr.Envelope> = cluster.submit_batch(ClusterBatch {
+        client_id: 1, request_num: 1, op: ClusterOp.CreateAccounts([a1]),
+    })?
+
+    // Deliver VSR consensus messages WITHOUT applying yet so commit_num == 1, applied_op == 0.
+    let q: Vec<blood_vsr.Envelope> = move msgs
+    while !q.is_empty() {
+        let wave: Vec<blood_vsr.Envelope> = std.mem.take(mut q)
+        for env in move wave {
+            let out: Vec<blood_vsr.Envelope> = cluster.nodes[env.to].replica.step(env)
+            for m in move out { q.push(move m) }
+        }
+    }
+    assert cluster.nodes[0].replica.commit_num() == 1 && cluster.nodes[0].applied_op == 0
+
+    // Missing payload -> Error.PayloadMissing(1)
+    let empty_store: ClusterPayloadStore = ClusterPayloadStore.new()
+    assert (try apply_committed(mut cluster.nodes[0], empty_store)) == .Err(Error.PayloadMissing(1))
+    assert cluster.nodes[0].applied_op == 0 && cluster.nodes[0].ledger.account_count() == 0
+
+    // Tampered payload bytes -> Error.PayloadHashMismatch(1) and ledger untouched!
+    let tampered_store: ClusterPayloadStore = ClusterPayloadStore.new()
+    let tampered_bytes: Vec<u8> = encode_cluster_op(ClusterOp.ExpirePending(999))?
+    tampered_store.put_raw(1, 1, move tampered_bytes)
+    assert (try apply_committed(mut cluster.nodes[0], tampered_store)) == .Err(Error.PayloadHashMismatch(1))
+    assert cluster.nodes[0].applied_op == 0 && cluster.nodes[0].ledger.account_count() == 0
+
+    // Valid payload applies cleanly across all 3 nodes
+    let _ = cluster.apply_all_committed()?
+    cluster.verify_invariants()?
+
+    // 1. WAL frame divergence on replica 1 (while snapshots & metadata are still identical!) -> kills wal_frames check!
+    let orig_b: u8 = cluster.nodes[1].wal_frames[0][0]
+    cluster.nodes[1].wal_frames[0][0] = orig_b ^ 0xFFu8
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[1].wal_frames[0][0] = orig_b
+
+    // 2. apply_committed rejects commit_num < applied_op regression
+    cluster.nodes[0].applied_op = 5
+    assert (try apply_committed(mut cluster.nodes[0], cluster.payloads)) is .Err(Error.ClusterDivergence(_))
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[0].applied_op = 1
+
+    // 3. Crashed node retaining non-zero applied_op fails verify_cluster_ledger_invariants!
+    cluster.nodes[2].crashed = true
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[2].crashed = false
+
+    // 4. Adjacent replica (0 vs 1) metadata divergence checks: wal_crc, wal_seq, last_timestamp, snap_i != snap_j!
+    let saved_wal_crc: u32 = cluster.nodes[1].wal_crc
+    cluster.nodes[1].wal_crc = saved_wal_crc ^ 0x1234u32
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[1].wal_crc = saved_wal_crc
+
+    let saved_wal_seq: u64 = cluster.nodes[1].wal_seq
+    cluster.nodes[1].wal_seq = saved_wal_seq + 1
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+    cluster.nodes[1].wal_seq = saved_wal_seq
+
+    // Advance replica 1's ledger timestamp alone (wal_frames/crc/seq unchanged) -> caught by last_timestamp check!
+    let _ = cluster.nodes[1].ledger.expire_pending(50) catch { e => fail Error.Ledger(e) }
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+
+    // Sync replica 0 and 2 timestamps to 51, add account 99 at timestamp 51 on replica 1 ONLY ->
+    // now last_timestamp, transfer_count, wal_frames, wal_crc, wal_seq ALL match, ONLY snap_i != snap_j differs!
+    let _ = cluster.nodes[0].ledger.expire_pending(51) catch { e => fail Error.Ledger(e) }
+    let _ = cluster.nodes[2].ledger.expire_pending(51) catch { e => fail Error.Ledger(e) }
+    let extra: blood_ledger.Account = blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(99), 840u32, 100u16, blood_ledger.AccountFlags.none(), 51,
+    )
+    cluster.nodes[1].ledger.create_account(extra) catch { e => fail Error.Ledger(e) }
+    assert (try cluster.verify_invariants()) is .Err(Error.ClusterDivergence(_))
+}
+
+test "Cluster VOPR config validation, boundary bps, zero-fault toggles, and 3-node / 5-node golden determinism" {
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, chaos_ticks: 0 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, drop_bps: 10_001 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, dup_bps: 10_001 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, reorder_bps: 10_001 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, partition_bps: 10_001 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, crash_bps: 10_001 })) is .Err(Error.InvalidArgs(_))
+    assert (try run_cluster_vopr(ClusterVoprConfig { seed: 1, node_count: 2 })) == .Err(Error.Vsr(blood_vsr.Error.InvalidClusterSize))
+
+    // Insufficient heal_ticks (1 tick) under heavy faults fails Error.LivenessViolation!
+    assert (try run_cluster_vopr(ClusterVoprConfig {
+        seed: 1,
+        node_count: 3,
+        chaos_ticks: 40,
+        heal_ticks: 1,
+        drop_bps: 5_000,
+        partition_bps: 5_000,
+        crash_bps: 5_000,
+    })) is .Err(Error.LivenessViolation(_))
+
+    // Exact 10_000 bps upper boundary AND heal_ticks == 0 succeed cleanly!
+    let max_bps: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig {
+        seed: 3,
+        node_count: 3,
+        chaos_ticks: 8,
+        heal_ticks: 0,
+        drop_bps: 10_000,
+        dup_bps: 10_000,
+        reorder_bps: 10_000,
+        partition_bps: 10_000,
+        crash_bps: 10_000,
+    })?
+    assert max_bps.messages_dropped > 0 && max_bps.partitions_injected >= 1
+
+    // Zero-fault deterministic run
+    let clean: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig {
+        seed: 7,
+        node_count: 3,
+        chaos_ticks: 60,
+        heal_ticks: 20,
+        drop_bps: 0,
+        dup_bps: 0,
+        reorder_bps: 0,
+        partition_bps: 0,
+        crash_bps: 0,
+    })?
+    assert clean.messages_dropped == 0 && clean.partitions_injected == 0
+        && clean.primary_crashes == 0 && clean.backup_crashes == 0
+        && clean.total_ops_committed > 5 && clean.transfers_applied > 0
+        && clean.ledger_total_volume > blood_ledger.WIDE_ZERO
+
+    // Bit-for-bit golden deterministic replay on 3-node (seed=1, 160 ticks) AND 5-node (seed=2, 140 ticks)!
+    let r3_a: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig { seed: 1, node_count: 3, chaos_ticks: 160 })?
+    let r3_b: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig { seed: 1, node_count: 3, chaos_ticks: 160 })?
+    assert r3_a == r3_b
+    assert r3_a.views_seen == 7 && r3_a.final_view == 6 && r3_a.total_ops_committed == 50
+        && r3_a.transfers_applied == 26 && r3_a.transfers_rejected == 21
+        && r3_a.messages_sent == 585 && r3_a.messages_dropped == 195
+        && r3_a.partitions_injected == 5
+        && r3_a.primary_crashes == 1 && r3_a.backup_crashes == 3 && r3_a.recoveries == 4
+        && r3_a.final_commit_num == 50 && r3_a.ledger_total_volume.lo == 31_697
+
+    let r5_a: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig { seed: 2, node_count: 5, chaos_ticks: 140 })?
+    let r5_b: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig { seed: 2, node_count: 5, chaos_ticks: 140 })?
+    assert r5_a == r5_b
+    assert r5_a.node_count == 5 && r5_a.views_seen == 7 && r5_a.final_view == 6 && r5_a.total_ops_committed == 41
+        && r5_a.transfers_applied == 11 && r5_a.transfers_rejected == 16
+        && r5_a.messages_sent == 970 && r5_a.messages_dropped == 170
+        && r5_a.primary_crashes == 2 && r5_a.backup_crashes == 1 && r5_a.recoveries == 3
+        && r5_a.final_commit_num == 41 && r5_a.ledger_total_volume.lo == 54_187
+}
+
+test "Cluster VOPR seeded 3-node and 5-node VSR+Ledger fault sweep proves safety and liveness" (seed: u64) {
+    let nodes: u64 = if (seed % 4) == 0 { 5 } else { 3 }
+    let rep: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig {
+        seed: seed + 1,
+        node_count: nodes,
+        chaos_ticks: 120,
+        heal_ticks: 60,
+    })?
+    assert rep.node_count == nodes
+    assert rep.total_ops_committed >= 2
+    assert rep.final_commit_num == rep.total_ops_committed
+    assert rep.transfers_applied >= 1
+    assert rep.ledger_total_volume > blood_ledger.WIDE_ZERO
+}

@@ -60,3 +60,58 @@ pub fn bench_wire_frame_roundtrip_10(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+/// Benchmarks committing and applying 50 double-entry transfers across a deterministic 3-node
+/// `blood_vsr` + `blood_ledger` replicated cluster (full Prepare -> PrepareOk -> Commit -> WAL + Ledger apply).
+pub fn bench_cluster_commit_50_transfers(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let cluster: ReplicatedCluster = match try ReplicatedCluster.new(3) {
+            .Ok(c) => c
+            .Err(_) => { assert false; return 0 }
+        }
+        let a1: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(1), 840u32, 100u16, blood_ledger.AccountFlags.none(), 0,
+        )
+        let a2: blood_ledger.Account = blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(2), 840u32, 200u16,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS), 0,
+        )
+        let boot_msgs: Vec<blood_vsr.Envelope> = match try cluster.submit_batch(ClusterBatch {
+            client_id: 1,
+            request_num: 1,
+            op: ClusterOp.CreateAccounts([a1, a2]),
+        }) {
+            .Ok(m) => m
+            .Err(_) => { assert false; return 0 }
+        }
+        match try cluster_deliver_and_apply(mut cluster, move boot_msgs) {
+            .Ok(_) => {}
+            .Err(_) => { assert false }
+        }
+        for i in 0..50 {
+            let tx: blood_ledger.Transfer = blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(100 + i),
+                blood_ledger.U128.from_u64(1),
+                blood_ledger.U128.from_u64(2),
+                blood_ledger.U128.from_u64(1_000 + i),
+                840u32,
+                1u16,
+                0,
+            )
+            let msgs: Vec<blood_vsr.Envelope> = match try cluster.submit_batch(ClusterBatch {
+                client_id: 1,
+                request_num: 2 + i,
+                op: ClusterOp.CreateTransfers([tx]),
+            }) {
+                .Ok(m) => m
+                .Err(_) => { assert false; return 0 }
+            }
+            match try cluster_deliver_and_apply(mut cluster, move msgs) {
+                .Ok(st) => { acc += st.transfers_applied }
+                .Err(_) => { assert false }
+            }
+        }
+    }
+    acc.black_box()
+}

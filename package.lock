@@ -8,5 +8,13 @@ Lock {
       commit: "b69a0b3bc6a784b0db0387399dabb4a5228462ac"
       hash: "blake3:7eaa46b96562fd0b5ee15909686373d2a5f5d24403cdcc0de3fdca2cfb79b172"
     }
+    LockedDep {
+      name: "blood_vsr"
+      url: "https://github.com/blood-finance/blood-vsr"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "e090513f1577e39f4303cd60eb81b35c0720937e"
+      hash: "blake3:fd89dfac3316afd501a6e906c031a86fbf4151d9a876db6ff99b01df61bc8be0"
+    }
   ]
 }

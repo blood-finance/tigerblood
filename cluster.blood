@@ -1,0 +1,544 @@
+namespace tigerblood
+
+/// Canonical binary tags for deterministic VSR replicated accounting operations.
+pub const CLUSTER_OP_CREATE_ACCOUNTS: u8 = 1
+pub const CLUSTER_OP_CREATE_TRANSFERS: u8 = 2
+pub const CLUSTER_OP_EXPIRE_PENDING: u8 = 3
+
+/// Deterministic accounting operation replicated through `blood_vsr` consensus.
+@derive(Eq, Show)
+pub enum ClusterOp {
+    CreateAccounts(Vec<blood_ledger.Account>)
+    CreateTransfers(Vec<blood_ledger.Transfer>)
+    ExpirePending(u64)
+}
+
+/// Client-submitted replicated batch addressed by a unique `(client_id, request_num)` pair.
+@derive(Eq, Show)
+pub struct ClusterBatch {
+    pub client_id: u64
+    pub request_num: u64
+    pub op: ClusterOp
+}
+
+/// Lookup key tying a replicated `blood_vsr.LogEntry` to its canonical serialized payload.
+@derive(Copy, Eq, Hash, Show)
+pub struct ClusterPayloadKey {
+    pub client_id: u64
+    pub request_num: u64
+}
+
+/// Content-verified payload table keyed by `(client_id, request_num)`.
+/// Every read is verified against `blood_vsr.LogEntry.payload_hash` before execution.
+pub struct ClusterPayloadStore {
+    priv entries: Map<ClusterPayloadKey, Vec<u8>>
+}
+
+pub fn ClusterPayloadStore.new() -> ClusterPayloadStore {
+    ClusterPayloadStore { entries: Map.new() }
+}
+
+/// Encodes `op`, stores its canonical bytes under `(client_id, request_num)`, and returns
+/// its deterministic 64-bit FNV-1a payload hash for `blood_vsr.Replica.client_request`.
+pub fn ClusterPayloadStore.put(
+    mut store: ClusterPayloadStore,
+    client_id: u64,
+    request_num: u64,
+    op: ClusterOp,
+) -> u64 fails { Error } {
+    let raw: Vec<u8> = encode_cluster_op(op)?
+    let hash: u64 = cluster_payload_hash(raw)
+    store.put_raw(client_id, request_num, move raw)
+    hash
+}
+
+/// Stores raw payload bytes under `(client_id, request_num)`.
+pub fn ClusterPayloadStore.put_raw(
+    mut store: ClusterPayloadStore,
+    client_id: u64,
+    request_num: u64,
+    move raw: Vec<u8>,
+) {
+    store.entries.insert(ClusterPayloadKey { client_id, request_num }, move raw)
+}
+
+pub fn ClusterPayloadStore.lookup(
+    store: ClusterPayloadStore,
+    client_id: u64,
+    request_num: u64,
+) -> Option<Vec<u8>> {
+    store.entries.lookup(ClusterPayloadKey { client_id, request_num })
+}
+
+/// Computes the deterministic 64-bit FNV-1a digest of a canonical serialized `ClusterOp`.
+pub fn cluster_payload_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(0x0000_0100_0000_01B3u64)
+    }
+    h
+}
+
+/// Encodes a `ClusterOp` into its canonical deterministic byte representation.
+pub fn encode_cluster_op(op: ClusterOp) -> Vec<u8> fails { Error } {
+    match op {
+        ClusterOp.CreateAccounts(accts) => {
+            let body: Vec<u8> = encode_accounts_payload(accts)?
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + body.len())
+            out.push_byte(CLUSTER_OP_CREATE_ACCOUNTS)
+            out.push_bytes(body)
+            std.bytes.Bytes.into_vec(move out)
+        }
+        ClusterOp.CreateTransfers(txs) => {
+            let body: Vec<u8> = encode_transfers_payload(txs)?
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + body.len())
+            out.push_byte(CLUSTER_OP_CREATE_TRANSFERS)
+            out.push_bytes(body)
+            std.bytes.Bytes.into_vec(move out)
+        }
+        ClusterOp.ExpirePending(now_ts) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+            out.push_byte(CLUSTER_OP_EXPIRE_PENDING)
+            out.push_u64_le(now_ts)
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+}
+
+/// Decodes a canonical `ClusterOp` byte payload, rejecting truncated or malformed payloads.
+pub fn decode_cluster_op(bytes: [u8]) -> ClusterOp fails { Error } {
+    if bytes.is_empty() {
+        fail Error.WireTruncated
+    }
+    let tag: u8 = bytes[0]
+    let rest: [u8] = bytes[1..bytes.len()]
+    if tag == CLUSTER_OP_CREATE_ACCOUNTS {
+        return ClusterOp.CreateAccounts(decode_accounts_payload(rest)?)
+    }
+    if tag == CLUSTER_OP_CREATE_TRANSFERS {
+        return ClusterOp.CreateTransfers(decode_transfers_payload(rest)?)
+    }
+    if tag == CLUSTER_OP_EXPIRE_PENDING {
+        if rest.len() != 8 {
+            fail Error.WireCorrupt
+        }
+        return ClusterOp.ExpirePending(wire_load_u64_le(rest, 0))
+    }
+    fail Error.WireCorrupt
+}
+
+/// Summary counters returned when applying committed VSR ops to a `ClusterNode` or cluster.
+@derive(Copy, Eq, Show)
+pub struct ClusterApplyStats {
+    pub ops_applied: u64
+    pub accounts_applied: u64
+    pub accounts_rejected: u64
+    pub transfers_applied: u64
+    pub transfers_rejected: u64
+    pub holds_expired: u64
+}
+
+priv fn zero_apply_stats() -> ClusterApplyStats {
+    ClusterApplyStats {
+        ops_applied: 0,
+        accounts_applied: 0,
+        accounts_rejected: 0,
+        transfers_applied: 0,
+        transfers_rejected: 0,
+        holds_expired: 0,
+    }
+}
+
+priv fn add_apply_stats(a: ClusterApplyStats, b: ClusterApplyStats) -> ClusterApplyStats {
+    ClusterApplyStats {
+        ops_applied: a.ops_applied + b.ops_applied,
+        accounts_applied: a.accounts_applied + b.accounts_applied,
+        accounts_rejected: a.accounts_rejected + b.accounts_rejected,
+        transfers_applied: a.transfers_applied + b.transfers_applied,
+        transfers_rejected: a.transfers_rejected + b.transfers_rejected,
+        holds_expired: a.holds_expired + b.holds_expired,
+    }
+}
+
+/// Pure, zero-`needs` replicated accounting node composing `blood_vsr.Replica` (consensus)
+/// with `blood_ledger.Ledger` (double-entry accounting state machine) and a chained WAL log.
+pub struct ClusterNode {
+    pub replica: blood_vsr.Replica
+    pub ledger: blood_ledger.Ledger
+    pub applied_op: u64
+    pub wal_frames: Vec<Vec<u8>>
+    pub wal_seq: u64
+    pub wal_crc: u32
+    pub transfers_applied: u64
+    pub transfers_rejected: u64
+    pub crashed: bool
+}
+
+pub fn ClusterNode.new(config: blood_vsr.ClusterConfig, replica_id: u64) -> ClusterNode fails { Error } {
+    let replica: blood_vsr.Replica = blood_vsr.Replica.new(config, replica_id) catch {
+        e => fail Error.Vsr(e)
+    }
+    ClusterNode {
+        replica,
+        ledger: blood_ledger.Ledger.new(),
+        applied_op: 0,
+        wal_frames: [],
+        wal_seq: 0,
+        wal_crc: 0u32,
+        transfers_applied: 0,
+        transfers_rejected: 0,
+        crashed: false,
+    }
+}
+
+/// Deterministically applies all committed VSR log entries `(applied_op + 1)..=commit_num`
+/// in exact `op` order to `node.ledger`, verifying each payload's FNV-1a hash against
+/// `LogEntry.payload_hash` before execution.
+///
+/// Business-level rejections (e.g. overdrafts, duplicate conflicts, expired holds) are handled
+/// deterministically and identically across ALL replicas without halting consensus.
+pub fn apply_committed(
+    mut node: ClusterNode,
+    payloads: ClusterPayloadStore,
+) -> ClusterApplyStats fails { Error } {
+    let stats: ClusterApplyStats = zero_apply_stats()
+    if node.crashed {
+        return stats
+    }
+    let commit_num: u64 = node.replica.commit_num()
+    if commit_num < node.applied_op {
+        fail Error.ClusterDivergence("commit_num regressed below applied_op")
+    }
+
+    let committed: [blood_vsr.LogEntry] = node.replica.committed_log()
+    for op in (node.applied_op + 1)..=commit_num {
+        let entry: blood_vsr.LogEntry = committed[op - 1]
+        if entry.op != op {
+            fail Error.ClusterDivergence("non-contiguous VSR op number at $op")
+        }
+        let raw: Vec<u8> = match payloads.lookup(entry.client_id, entry.request_num) {
+            .Some(bytes) => bytes
+            .None => fail Error.PayloadMissing(op)
+        }
+        let got_hash: u64 = cluster_payload_hash(raw)
+        if got_hash != entry.payload_hash {
+            fail Error.PayloadHashMismatch(op)
+        }
+        let decoded: ClusterOp = decode_cluster_op(raw)?
+        match decoded {
+            ClusterOp.CreateAccounts(raw_accts) => {
+                let base_ts: u64 = node.ledger.last_timestamp()
+                let stamped: Vec<blood_ledger.Account> = Vec.with_capacity(raw_accts.len())
+                for i in 0..raw_accts.len() {
+                    let a: blood_ledger.Account = raw_accts[i]
+                    let ts: u64 = if a.timestamp == 0 {
+                        base_ts.checked_add(i + 1) catch { _ => fail Error.Ledger(blood_ledger.Error.Overflow) }
+                    } else {
+                        a.timestamp
+                    }
+                    stamped.push(blood_ledger.Account { timestamp: ts, ..a })
+                }
+                let outcome: blood_ledger.BatchOutcome = node.ledger.create_accounts_detailed(stamped)
+                stats.accounts_applied += outcome.newly_applied_indices.len()
+                stats.accounts_rejected += outcome.errors.len()
+                if !outcome.newly_applied_indices.is_empty() {
+                    let applied: Vec<blood_ledger.Account> = blood_ledger.canonicalize_accounts_for_wal(
+                        stamped,
+                        outcome.newly_applied_indices,
+                    )
+                    let next_seq: u64 = node.wal_seq + 1
+                    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + applied.len() * 32)
+                    let crc: u32 = blood_ledger.encode_account_batch_frame(
+                        applied, next_seq, node.wal_crc, mut frame,
+                    ) catch {
+                        e => fail Error.Ledger(e)
+                    }
+                    node.wal_frames.push(std.bytes.Bytes.into_vec(move frame))
+                    node.wal_seq = next_seq
+                    node.wal_crc = crc
+                }
+            }
+            ClusterOp.CreateTransfers(raw_txs) => {
+                let base_ts: u64 = node.ledger.last_timestamp()
+                let stamped: Vec<blood_ledger.Transfer> = Vec.with_capacity(raw_txs.len())
+                for i in 0..raw_txs.len() {
+                    let t: blood_ledger.Transfer = raw_txs[i]
+                    let ts: u64 = if t.timestamp == 0 {
+                        base_ts.checked_add(i + 1) catch { _ => fail Error.Ledger(blood_ledger.Error.Overflow) }
+                    } else {
+                        t.timestamp
+                    }
+                    stamped.push(blood_ledger.Transfer { timestamp: ts, ..t })
+                }
+                let outcome: blood_ledger.BatchOutcome = node.ledger.post_transfers_detailed(stamped)
+                let newly: u64 = outcome.newly_applied_indices.len()
+                let rej: u64 = outcome.errors.len()
+                stats.transfers_applied += newly
+                stats.transfers_rejected += rej
+                node.transfers_applied += newly
+                node.transfers_rejected += rej
+                if !outcome.newly_applied_indices.is_empty() {
+                    let applied: Vec<blood_ledger.Transfer> = blood_ledger.canonicalize_transfers_for_wal(
+                        stamped,
+                        outcome.newly_applied_indices,
+                    )
+                    let next_seq: u64 = node.wal_seq + 1
+                    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + applied.len() * 104)
+                    let crc: u32 = blood_ledger.encode_transfer_batch_frame(
+                        applied, next_seq, node.wal_crc, mut frame,
+                    ) catch {
+                        e => fail Error.Ledger(e)
+                    }
+                    node.wal_frames.push(std.bytes.Bytes.into_vec(move frame))
+                    node.wal_seq = next_seq
+                    node.wal_crc = crc
+                }
+            }
+            ClusterOp.ExpirePending(req_ts) => {
+                let now_ts: u64 = if req_ts == 0 {
+                    node.ledger.last_timestamp().checked_add(1) catch {
+                        _ => fail Error.Ledger(blood_ledger.Error.Overflow)
+                    }
+                } else {
+                    req_ts
+                }
+                let exp_res: Result<u64, blood_ledger.Error> = try node.ledger.expire_pending(now_ts)
+                if exp_res is .Ok(expired) {
+                    stats.holds_expired += expired
+                    let next_seq: u64 = node.wal_seq + 1
+                    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+                    let crc: u32 = blood_ledger.encode_expire_pending_frame(
+                        now_ts, next_seq, node.wal_crc, mut frame,
+                    ) catch {
+                        e => fail Error.Ledger(e)
+                    }
+                    node.wal_frames.push(std.bytes.Bytes.into_vec(move frame))
+                    node.wal_seq = next_seq
+                    node.wal_crc = crc
+                }
+            }
+        }
+        node.applied_op = op
+        stats.ops_applied += 1
+    }
+    stats
+}
+
+/// Simulates a sudden node crash: transitions `blood_vsr.Replica` into `Recovering` (preserving
+/// durable consensus state) and wipes volatile ledger/WAL state in memory.
+pub fn crash_node(mut node: ClusterNode) {
+    node.replica.crash_to_recovering()
+    node.ledger = blood_ledger.Ledger.new()
+    node.applied_op = 0
+    node.wal_frames.clear()
+    node.wal_seq = 0
+    node.wal_crc = 0u32
+    node.transfers_applied = 0
+    node.transfers_rejected = 0
+    node.crashed = true
+}
+
+/// Recovers a crashed `ClusterNode`: invokes `blood_vsr.Replica.finish_recovery()` and rebuilds
+/// `node.ledger` + chained WAL frames deterministically by replaying committed ops `1..=commit_num`.
+pub fn recover_node(
+    mut node: ClusterNode,
+    payloads: ClusterPayloadStore,
+) -> ClusterApplyStats fails { Error } {
+    node.replica.finish_recovery()
+    node.ledger = blood_ledger.Ledger.new()
+    node.applied_op = 0
+    node.wal_frames.clear()
+    node.wal_seq = 0
+    node.wal_crc = 0u32
+    node.transfers_applied = 0
+    node.transfers_rejected = 0
+    node.crashed = false
+    apply_committed(mut node, payloads)?
+}
+
+/// Verifies ALL THREE replicated accounting cluster invariants across all nodes:
+/// 1. `blood_vsr.verify_cluster_safety(replicas)` (Agreement, Prefix, Monotonicity, `Normal => normal_view == view`)
+/// 2. Every replica's `blood_ledger.Ledger.verify_invariants()` (exact 192-bit `WideSum` double-entry conservation + flags)
+/// 3. Exact state-machine equivalence:
+///    - For every pair of online nodes `(i, j)`, their durable WAL frame chains match byte-for-byte
+///      across their shared prefix `0..min(wal_frames_i.len(), wal_frames_j.len())`, AND
+///    - Whenever `applied_op_i == applied_op_j`, their full account snapshots (`debits_posted`,
+///      `credits_posted`, `debits_pending`, `credits_pending`, `flags`, `timestamp`), transfer counts,
+///      and WAL chain CRCs are 100% identical!
+pub fn verify_cluster_ledger_invariants(nodes: [ClusterNode]) fails { Error } {
+    if nodes.is_empty() {
+        fail Error.ClusterDivergence("empty cluster")
+    }
+    let replicas: Vec<blood_vsr.Replica> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        replicas.push(nodes[i].replica.clone())
+    }
+    blood_vsr.verify_cluster_safety(replicas) catch {
+        e => fail Error.Vsr(e)
+    }
+
+    for i in 0..nodes.len() {
+        if nodes[i].crashed {
+            if nodes[i].applied_op != 0 {
+                fail Error.ClusterDivergence("crashed node $i retained non-zero applied_op")
+            }
+        } else if nodes[i].applied_op > nodes[i].replica.commit_num() {
+            fail Error.ClusterDivergence("node $i applied_op exceeded commit_num")
+        }
+        let _ = nodes[i].ledger.verify_invariants() catch {
+            e => fail Error.Ledger(e)
+        }
+    }
+
+    for i in 0..nodes.len() {
+        if nodes[i].crashed { continue }
+        for j in (i + 1)..nodes.len() {
+            if nodes[j].crashed { continue }
+            let shared_wal: u64 = std.num.min(nodes[i].wal_frames.len(), nodes[j].wal_frames.len())
+            for k in 0..shared_wal {
+                if nodes[i].wal_frames[k] != nodes[j].wal_frames[k] {
+                    fail Error.ClusterDivergence("WAL frame $k diverged between replicas $i and $j")
+                }
+            }
+            if nodes[i].applied_op == nodes[j].applied_op {
+                let snap_i: Vec<blood_ledger.Account> = nodes[i].ledger.snapshot_accounts()
+                let snap_j: Vec<blood_ledger.Account> = nodes[j].ledger.snapshot_accounts()
+                if snap_i != snap_j {
+                    fail Error.ClusterDivergence(
+                        "account snapshots diverged between replicas $i and $j at op ${nodes[i].applied_op}"
+                    )
+                }
+                if nodes[i].ledger.transfer_count() != nodes[j].ledger.transfer_count()
+                    || nodes[i].ledger.last_timestamp() != nodes[j].ledger.last_timestamp()
+                    || nodes[i].wal_crc != nodes[j].wal_crc
+                    || nodes[i].wal_seq != nodes[j].wal_seq
+                {
+                    fail Error.ClusterDivergence(
+                        "ledger metadata or WAL chain diverged between replicas $i and $j at op ${nodes[i].applied_op}"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// High-level deterministic VSR replicated accounting cluster (`3` or `5` replicas, zero `needs`).
+pub struct ReplicatedCluster {
+    pub config: blood_vsr.ClusterConfig
+    pub nodes: Vec<ClusterNode>
+    pub payloads: ClusterPayloadStore
+}
+
+pub fn ReplicatedCluster.new(node_count: u64) -> ReplicatedCluster fails { Error } {
+    let config: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(node_count) catch {
+        e => fail Error.Vsr(e)
+    }
+    let nodes: Vec<ClusterNode> = Vec.with_capacity(node_count)
+    for i in 0..node_count {
+        nodes.push(ClusterNode.new(config, i)?)
+    }
+    ReplicatedCluster {
+        config,
+        nodes,
+        payloads: ClusterPayloadStore.new(),
+    }
+}
+
+/// Returns the highest-view online `Normal` primary replica ID, if any.
+pub fn ReplicatedCluster.find_normal_primary(c: ReplicatedCluster) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_view: u64 = 0
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].crashed { continue }
+        if c.nodes[i].replica.status() == blood_vsr.ReplicaStatus.Normal && c.nodes[i].replica.is_primary() {
+            if best.is_none() || c.nodes[i].replica.view() > best_view {
+                best = .Some(i)
+                best_view = c.nodes[i].replica.view()
+            }
+        }
+    }
+    best
+}
+
+/// Encodes and stores `batch`, then submits its payload hash to the active `Normal` primary.
+pub fn ReplicatedCluster.submit_batch(
+    mut c: ReplicatedCluster,
+    batch: ClusterBatch,
+) -> Vec<blood_vsr.Envelope> fails { Error } {
+    let pid: u64 = match c.find_normal_primary() {
+        .Some(id) => id
+        .None => fail Error.Vsr(blood_vsr.Error.NotPrimary)
+    }
+    let hash: u64 = c.payloads.put(batch.client_id, batch.request_num, batch.op)?
+    c.nodes[pid].replica.client_request(batch.client_id, batch.request_num, hash) catch {
+        e => fail Error.Vsr(e)
+    }
+}
+
+/// Applies all committed VSR entries on every online node in the cluster.
+pub fn ReplicatedCluster.apply_all_committed(mut c: ReplicatedCluster) -> ClusterApplyStats fails { Error } {
+    let total: ClusterApplyStats = zero_apply_stats()
+    for i in 0..c.nodes.len() {
+        if !c.nodes[i].crashed {
+            let s: ClusterApplyStats = apply_committed(mut c.nodes[i], c.payloads)?
+            total = add_apply_stats(total, s)
+        }
+    }
+    total
+}
+
+/// Verifies all VSR consensus + double-entry ledger + state-machine equivalence invariants.
+pub fn ReplicatedCluster.verify_invariants(c: ReplicatedCluster) fails { Error } {
+    verify_cluster_ledger_invariants(c.nodes)?
+}
+
+/// Delivers all in-flight VSR envelopes cleanly in deterministic FIFO waves until quiescent,
+/// applying committed ops on every online node and checking cluster invariants (for deterministic
+/// cluster tests and benchmarks).
+priv fn cluster_deliver_and_apply(
+    mut c: ReplicatedCluster,
+    move initial: Vec<blood_vsr.Envelope>,
+) -> ClusterApplyStats fails { Error } {
+    let queue: Vec<blood_vsr.Envelope> = move initial
+    let total: ClusterApplyStats = zero_apply_stats()
+    let rounds: u64 = 0
+    while !queue.is_empty() {
+        if rounds > 64 {
+            fail Error.LivenessViolation("deliver_and_apply exceeded 64 rounds")
+        }
+        let wave: Vec<blood_vsr.Envelope> = std.mem.take(mut queue)
+        for env in move wave {
+            let dst: u64 = env.to
+            if dst < c.nodes.len() && !c.nodes[dst].crashed {
+                let out: Vec<blood_vsr.Envelope> = c.nodes[dst].replica.step(env)
+                for m in move out {
+                    queue.push(move m)
+                }
+            }
+        }
+        let s: ClusterApplyStats = c.apply_all_committed()?
+        total = add_apply_stats(total, s)
+        c.verify_invariants()?
+        rounds += 1
+    }
+    total
+}
+
+/// Returns the total 192-bit posted ledger volume from replica 0 after verifying conservation.
+pub fn ReplicatedCluster.total_posted_volume(c: ReplicatedCluster) -> blood_ledger.WideSum fails { Error } {
+    let sums: Vec<blood_ledger.LedgerConservation> = c.nodes[0].ledger.verify_invariants() catch {
+        e => fail Error.Ledger(e)
+    }
+    let vol: blood_ledger.WideSum = blood_ledger.WIDE_ZERO
+    for i in 0..sums.len() {
+        let s: blood_ledger.WideSum = sums[i].total_debits_posted
+        vol = vol.add_u128(blood_ledger.U128 { lo: s.lo, hi: s.hi }) catch {
+            e => fail Error.Ledger(e)
+        }
+        let hi2: u64 = vol.hi2.checked_add(s.hi2) catch {
+            _ => fail Error.Ledger(blood_ledger.Error.Overflow)
+        }
+        vol = blood_ledger.WideSum { hi2, hi: vol.hi, lo: vol.lo }
+    }
+    vol
+}

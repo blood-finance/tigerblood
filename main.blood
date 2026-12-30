@@ -2,12 +2,15 @@ namespace tigerblood
 
 priv fn print_usage() needs { std.sys.Stdio } fails { Error } {
     let usage: str = """
-tigerblood v0.1.0 — TigerBeetle-inspired accounting server & VOPR fault simulator in Blood
+tigerblood v0.2.0 — TigerBeetle-inspired accounting server, VSR cluster & VOPR fault simulator in Blood
 Usage:
-  tigerblood sim [--seed N] [--ops N]        Run deterministic VOPR crash/network fault simulator
-  tigerblood start [--data PATH] [--port N]  Start single-node durable WAL TCP ledger server
-  tigerblood ping [--port N]                 Ping a running tigerblood TCP server
-  tigerblood smoke [--port N]                Run an end-to-end client smoke batch against a live server
+  tigerblood version                                        Print version
+  tigerblood sim [--seed N] [--ops N]                       Run single-node WAL VOPR crash/network fault simulator
+  tigerblood cluster-vopr [--seeds N] [--ticks T] [--nodes 3|5]
+                                                            Run multi-node VSR + Ledger VOPR fault simulator
+  tigerblood start [--data PATH] [--port N]                 Start single-node durable WAL TCP ledger server
+  tigerblood ping [--port N]                                Ping a running tigerblood TCP server
+  tigerblood smoke [--port N]                               Run an end-to-end client smoke batch against a live server
 """
     std.sys.Stdio.write_out(usage) catch { e => fail Error.Io("$e") }
 }
@@ -41,6 +44,66 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.S
         return 0u8
     }
     let cmd: str = args[0]
+    if cmd == "version" {
+        std.sys.Stdio.write_out("tigerblood v0.2.0\n") catch { e => fail Error.Io("$e") }
+        return 0u8
+    }
+    if cmd == "cluster-vopr" {
+        let seeds: u64 = 5
+        let ticks: u64 = 160
+        let nodes: u64 = 3
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--seeds" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --seeds") }
+                seeds = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --seeds") }
+                i += 2
+            } else if args[i] == "--ticks" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --ticks") }
+                ticks = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --ticks") }
+                i += 2
+            } else if args[i] == "--nodes" {
+                if i + 1 >= args.len() { fail Error.InvalidArgs("missing value for --nodes") }
+                nodes = std.num.parse_u64(args[i + 1]) catch { _ => fail Error.InvalidArgs("invalid --nodes") }
+                i += 2
+            } else {
+                fail Error.InvalidArgs("unknown flag for cluster-vopr: ${args[i]}")
+            }
+        }
+        if seeds == 0 || ticks == 0 || (nodes != 3 && nodes != 5) {
+            fail Error.InvalidArgs("cluster-vopr requires --seeds >= 1, --ticks >= 1, and --nodes 3|5")
+        }
+        let t0: u64 = std.perf.now_ns()
+        let agg_ops: u64 = 0
+        let agg_applied: u64 = 0
+        let agg_rejected: u64 = 0
+        let agg_views: u64 = 0
+        let agg_crashes: u64 = 0
+        let agg_recoveries: u64 = 0
+        let agg_partitions: u64 = 0
+        for s in 1..=seeds {
+            let rep: ClusterVoprReport = run_cluster_vopr(ClusterVoprConfig {
+                seed: s,
+                node_count: nodes,
+                chaos_ticks: ticks,
+            })?
+            agg_ops += rep.total_ops_committed
+            agg_applied += rep.transfers_applied
+            agg_rejected += rep.transfers_rejected
+            agg_views += rep.views_seen
+            agg_crashes += rep.primary_crashes + rep.backup_crashes
+            agg_recoveries += rep.recoveries
+            agg_partitions += rep.partitions_injected
+            let line: str = "  seed=${rep.seed} [PASS] nodes=${rep.node_count} views=${rep.views_seen} ops=${rep.total_ops_committed} txs=${rep.transfers_applied}/${rep.transfers_rejected} msgs=${rep.messages_sent}/${rep.messages_dropped} crashes=${rep.primary_crashes}p/${rep.backup_crashes}b rec=${rep.recoveries} vol=${rep.ledger_total_volume}\n"
+            std.sys.Stdio.write_out(line) catch { e => fail Error.Io("$e") }
+        }
+        let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+        let summary: str = "tigerblood cluster-vopr [PASS] seeds=$seeds nodes=$nodes ticks=$ticks elapsed=${elapsed_ms}ms\n"
+        summary.push("  committed ops : $agg_ops (transfers applied: $agg_applied, rejected: $agg_rejected)\n")
+        summary.push("  faults healed : $agg_views views, $agg_partitions partitions, $agg_crashes crashes, $agg_recoveries recoveries (0 safety/ledger divergences)\n")
+        std.sys.Stdio.write_out(summary) catch { e => fail Error.Io("$e") }
+        return 0u8
+    }
     if cmd == "sim" {
         let seed: u64 = 42
         let ops: u64 = 25_000
