@@ -1,8 +1,58 @@
 # `tigerblood`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Includes a pure deterministic 3-node & 5-node Viewstamped Replication (`blood_vsr`) replicated accounting cluster + multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (`v0.2.0`; live multi-node TCP cluster transport, authentication/TLS, and concurrent `.Poll` multiplexing deferred to `v0.3+`). Unaffiliated with TigerBeetle. On the single-node TCP server, sequential requests per connection are bounded at `MAX_REQUESTS_PER_CONNECTION` (`1,024`), while `std.sys.Net` in Blood `0.0.26` does not yet expose socket `SO_RCVTIMEO` read deadlines (so an idle local client can still hold the accept loop open until it disconnects), and repeated `OP_EXPIRE_PENDING` calls append WAL frames unconditionally. Not audited and not intended for production real-money workloads yet.
+**A TigerBeetle-inspired double-entry accounting server, deterministic Viewstamped Replication (VSR) cluster, and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
 
-**`tigerblood`** is a standalone TigerBeetle-inspired financial accounting server, deterministic Viewstamped Replication (VSR) replicated ledger cluster, and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood) — powered directly by our two pure `caps: []` dependencies: [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) and [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`).
+> **Pre-alpha / unaudited (`v0.2.0`, Blood `0.0.26`):** Ships a pure deterministic 3-node & 5-node VSR+Ledger cluster and multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (live multi-node TCP transport, auth/TLS, and `.Poll` multiplexing are deferred to `v0.3+`). Unaffiliated with TigerBeetle; not for production real-money workloads.
+
+Powered directly by two pure zero-capability (`caps: []`) libraries: [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) and [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`).
+
+## Watch a 3-Node Primary Crash & Recovery Replay
+
+Replay a deterministic 3-node primary crash, view change, new-primary commit, and old-primary recovery with zero lost transfers straight from the test suite:
+
+```sh
+blood test -k 'Primary crash'
+```
+
+Or build once and unleash the multi-node VSR + Ledger VOPR fault simulator (message drops, duplicates, reorderings, asymmetric partitions, primary & backup crashes, view changes, and post-heal liveness probes):
+
+```sh
+blood build tigerblood.main --release -o tigerblood
+./tigerblood cluster-vopr --seeds 10 --ticks 120 --nodes 3
+```
+
+```text
+  seed=1 [PASS] nodes=3 views=5 ops=39 txs=18/19 msgs=464/159 crashes=0p/3b rec=3 vol=WideSum { hi2: 0, hi: 0, lo: 22458 }
+  ...
+tigerblood cluster-vopr [PASS] seeds=10 nodes=3 ticks=120 elapsed=22ms
+  committed ops : 361 (transfers applied: 140, rejected: 159)
+  faults healed : 54 views, 26 partitions, 20 crashes, 20 recoveries (0 safety/ledger divergences)
+```
+
+## Quickstart
+
+```sh
+blood build tigerblood.main --release -o tigerblood
+
+# Print version
+./tigerblood version
+
+# Run the multi-node VSR + Ledger VOPR fault simulator (3-node or 5-node)
+./tigerblood cluster-vopr --seeds 10 --ticks 120 --nodes 3
+./tigerblood cluster-vopr --seeds 5 --ticks 140 --nodes 5
+
+# Run the single-node durable WAL VOPR crash/duplicate/torn-tail/bit-flip simulator
+./tigerblood sim --seed 42 --ops 10000
+
+# Start a durable single-node localhost TCP accounting server (exclusive WAL lock)
+./tigerblood start --data ./ledger.wal --port 3000
+
+# In another terminal: ping & run verified smoke batch (use a disposable WAL; smoke creates IDs 1, 2 & tx 10)
+./tigerblood ping --port 3000
+./tigerblood smoke --port 3000
+```
+
+> Star `tigerblood` to follow VSR replication, WAL recovery, and `v0.3+` live multi-node TCP transport milestones.
 
 ## Verification & Performance Scorecard
 
@@ -29,38 +79,10 @@ Manifest capabilities: `caps: [.Fs, .Net, .Stdio, .Env]` (`blood_ledger@v0.1.0` 
 | **Durable Single-Node WAL Store** | `storage.blood` (`linear struct WalStore`, exclusive `FlockMode.ExclusiveNonBlocking` lock, post-lock sizing & recovery sync barrier, parent-dir fsync on creation, canonicalized atomic `BLWL` v2 batch frames, fail-closed `poisoned` latch, `SyncMode.Stable`) | `needs { std.sys.Fs }` |
 | **Binary TCP Wire Server & Client** | `wire.blood` + `server.blood` (`TGBL` CRC-32 framed protocol, server-assigned monotonic timestamps, `MAX_REQUESTS_PER_CONNECTION = 1024` per-connection request cap, `OP_EXPIRE_PENDING`, per-item `(index, error_code)` batch errors, opaque wire error codes) | `needs { std.sys.Net, std.sys.Fs }` (`run_tcp_server_with_banner` also `std.sys.Stdio`) |
 
-## Quickstart
+## Scope & Single-Node TCP Caveats (`v0.2.0`)
 
-```sh
-blood build tigerblood.main --release -o tigerblood
-
-# Print version
-./tigerblood version
-
-# Run the multi-node VSR + Ledger VOPR fault simulator (3-node or 5-node)
-./tigerblood cluster-vopr --seeds 10 --ticks 120 --nodes 3
-./tigerblood cluster-vopr --seeds 5 --ticks 140 --nodes 5
-
-# Run the single-node durable WAL VOPR crash/duplicate/torn-tail/bit-flip simulator
-./tigerblood sim --seed 42 --ops 10000
-
-# Start a durable single-node localhost TCP accounting server (exclusive WAL lock)
-./tigerblood start --data ./ledger.wal --port 3000
-
-# In another terminal: ping & run verified smoke batch (use a disposable WAL; smoke creates IDs 1, 2 & tx 10)
-./tigerblood ping --port 3000
-./tigerblood smoke --port 3000
-```
-
-Example `cluster-vopr` output (native `-O3`, Apple Silicon):
-
-```text
-  seed=1 [PASS] nodes=3 views=5 ops=39 txs=18/19 msgs=464/159 crashes=0p/3b rec=3 vol=WideSum { hi2: 0, hi: 0, lo: 22458 }
-  ...
-tigerblood cluster-vopr [PASS] seeds=10 nodes=3 ticks=120 elapsed=22ms
-  committed ops : 361 (transfers applied: 140, rejected: 159)
-  faults healed : 54 views, 26 partitions, 20 crashes, 20 recoveries (0 safety/ledger divergences)
-```
+- **Simulation vs. live TCP:** Multi-node VSR consensus (`blood_vsr`) and fault injection run purely in-memory with zero network I/O (`cluster-vopr`); live network serving (`./tigerblood start`) is a localhost-only, unauthenticated single-node durable WAL TCP server (`v0.3+` scope: multi-node TCP transport, auth/TLS, concurrent `.Poll` multiplexing).
+- **Socket & WAL caveats:** Sequential requests per connection are bounded at `MAX_REQUESTS_PER_CONNECTION` (`1,024`). `std.sys.Net` in Blood `0.0.26` does not yet expose socket `SO_RCVTIMEO` read deadlines (so an idle local client can hold the accept loop open until it disconnects), and repeated `OP_EXPIRE_PENDING` calls append WAL frames unconditionally.
 
 ## Verification & Benchmarks
 
