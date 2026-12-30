@@ -1,10 +1,31 @@
-# `tigerblood`
+<div align="center">
+  <img src="assets/hero-banner.png" alt="tigerblood — Replicated Double-Entry Accounting Engine & VSR Cluster in Blood" width="100%" />
+</div>
 
-**A TigerBeetle-inspired double-entry accounting server, deterministic Viewstamped Replication (VSR) cluster, and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>TigerBeetle-inspired accounting server, 3/5-node VSR cluster &amp; VOPR simulator.</strong>
+</p>
 
-> **Pre-alpha / unaudited (`v0.2.0`, Blood `0.0.28`):** Ships a pure deterministic 3-node & 5-node VSR+Ledger cluster and multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (live multi-node TCP transport, auth/TLS, and `.Poll` multiplexing are deferred to `v0.3+`). Unaffiliated with TigerBeetle; not for production real-money workloads.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-%5B.Fs%2C%20.Net%2C%20.Stdio%2C%20.Env%5D-30363d?style=flat-square" alt="caps: [.Fs, .Net, .Stdio, .Env]" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-87.60%25-238636?style=flat-square" alt="Mutation kill rate 87.60%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Powered directly by two pure zero-capability (`caps: []`) libraries: [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) and [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`).
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="tigerblood live demo: 3-node VSR cluster VOPR fault simulation" width="100%" />
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Watch a 3-Node Primary Crash & Recovery Replay
 
