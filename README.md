@@ -2,7 +2,7 @@
 
 **A TigerBeetle-inspired double-entry accounting server, deterministic Viewstamped Replication (VSR) cluster, and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Pre-alpha / unaudited (`v0.2.0`, Blood `0.0.26`):** Ships a pure deterministic 3-node & 5-node VSR+Ledger cluster and multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (live multi-node TCP transport, auth/TLS, and `.Poll` multiplexing are deferred to `v0.3+`). Unaffiliated with TigerBeetle; not for production real-money workloads.
+> **Pre-alpha / unaudited (`v0.2.0`, Blood `0.0.28`):** Ships a pure deterministic 3-node & 5-node VSR+Ledger cluster and multi-node VOPR fault simulator alongside a localhost-only, unauthenticated single-node durable WAL TCP server (live multi-node TCP transport, auth/TLS, and `.Poll` multiplexing are deferred to `v0.3+`). Unaffiliated with TigerBeetle; not for production real-money workloads.
 
 Powered directly by two pure zero-capability (`caps: []`) libraries: [`blood-finance/blood-ledger`](https://github.com/blood-finance/blood-ledger) (`v0.1.0`) and [`blood-finance/blood-vsr`](https://github.com/blood-finance/blood-vsr) (`v0.1.0`).
 
@@ -56,7 +56,7 @@ blood build tigerblood.main --release -o tigerblood
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple Silicon) |
 | :--- | :--- |
 | **Capability Isolation** | Server: `[.Fs, .Net, .Stdio, .Env]` · `blood_ledger@v0.1.0`: **`caps: []`** · `blood_vsr@v0.1.0`: **`caps: []`** · Cluster + VOPR engines: `needs {}` |
 | **Checks & Sanitizers** | `blood check --all-errors` · **`0`** lint (`lexicon: true`) · **20/20** VM & `-O3` · `--guard=underflow` · `--asan` |
